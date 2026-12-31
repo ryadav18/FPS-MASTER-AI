@@ -17,6 +17,9 @@ private val Context.dataStore by preferencesDataStore(name = "fpsmaster_prefs")
 data class AppSettings(
     val onboardingCompleted: Boolean = false,
     val autoGamingModeEnabled: Boolean = false,
+    val primaryGamingConfigured: Boolean = false,
+    val avoidDuplicateOverlay: Boolean = true,
+    val respectOemProfile: Boolean = true,
     val selectedProfile: PerformanceProfileType = PerformanceProfileType.BALANCED,
     val overlayEnabled: Boolean = false,
     val overlayEdge: OverlayEdge = OverlayEdge.RIGHT,
@@ -25,7 +28,7 @@ data class AppSettings(
     val overlayYFraction: Float = 0.28f,
     val autoDndEnabled: Boolean = false,
     val telemetryIntervalMs: Int = 1500,
-    val aiProvider: String = "gemini", // "gemini" or "openai_compatible"
+    val aiProvider: String = "gemini",
     val aiEndpointUrl: String = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
     val aiModelName: String = "gemini-2.5-flash",
     val hinglishResponses: Boolean = true
@@ -36,6 +39,9 @@ class UserPreferences(private val context: Context) {
     private object Keys {
         val ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
         val AUTO_GAMING_MODE = booleanPreferencesKey("auto_gaming_mode")
+        val PRIMARY_CONFIGURED = booleanPreferencesKey("primary_configured")
+        val AVOID_DUP_OVERLAY = booleanPreferencesKey("avoid_dup_overlay")
+        val RESPECT_OEM_PROFILE = booleanPreferencesKey("respect_oem_profile")
         val SELECTED_PROFILE = stringPreferencesKey("selected_profile")
         val OVERLAY_ENABLED = booleanPreferencesKey("overlay_enabled")
         val OVERLAY_EDGE = stringPreferencesKey("overlay_edge")
@@ -56,6 +62,9 @@ class UserPreferences(private val context: Context) {
         AppSettings(
             onboardingCompleted = prefs[Keys.ONBOARDING_DONE] ?: false,
             autoGamingModeEnabled = prefs[Keys.AUTO_GAMING_MODE] ?: false,
+            primaryGamingConfigured = prefs[Keys.PRIMARY_CONFIGURED] ?: false,
+            avoidDuplicateOverlay = prefs[Keys.AVOID_DUP_OVERLAY] ?: true,
+            respectOemProfile = prefs[Keys.RESPECT_OEM_PROFILE] ?: true,
             selectedProfile = runCatching { PerformanceProfileType.valueOf(profileName) }
                 .getOrDefault(PerformanceProfileType.BALANCED),
             overlayEnabled = prefs[Keys.OVERLAY_ENABLED] ?: false,
@@ -80,6 +89,18 @@ class UserPreferences(private val context: Context) {
 
     suspend fun setAutoGamingMode(enabled: Boolean) {
         context.dataStore.edit { it[Keys.AUTO_GAMING_MODE] = enabled }
+    }
+
+    suspend fun setPrimaryGamingConfigured(configured: Boolean) {
+        context.dataStore.edit { it[Keys.PRIMARY_CONFIGURED] = configured }
+    }
+
+    suspend fun setAvoidDuplicateOverlay(avoid: Boolean) {
+        context.dataStore.edit { it[Keys.AVOID_DUP_OVERLAY] = avoid }
+    }
+
+    suspend fun setRespectOemProfile(respect: Boolean) {
+        context.dataStore.edit { it[Keys.RESPECT_OEM_PROFILE] = respect }
     }
 
     suspend fun setSelectedProfile(profile: PerformanceProfileType) {

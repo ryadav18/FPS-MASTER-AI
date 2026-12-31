@@ -9,8 +9,8 @@ data class GameEntity(
     @PrimaryKey val packageName: String,
     val displayName: String,
     val versionName: String,
-    val gameType: String, // TargetGameType.name
-    val profileType: String, // PerformanceProfileType.name
+    val gameType: String,
+    val profileType: String,
     val autoActivate: Boolean = true,
     val showFloatingPanel: Boolean = true,
     val preferredOverlayEdge: String = "RIGHT",
@@ -20,15 +20,15 @@ data class GameEntity(
 
 @Entity(tableName = "profile_configs")
 data class ProfileConfigEntity(
-    @PrimaryKey val profileType: String, // PerformanceProfileType.name
+    @PrimaryKey val profileType: String,
     val optionsJson: String,
     val updatedAtMs: Long = System.currentTimeMillis()
 )
 
 @Entity(tableName = "gfx_configs")
 data class GfxConfigEntity(
-    @PrimaryKey val gameKey: String, // "BGMI" or "BGMI_AIR" or packageName
-    val presetType: String, // GfxPresetType.name
+    @PrimaryKey val gameKey: String,
+    val presetType: String,
     val graphicsQuality: String,
     val frameRateTarget: String,
     val resolutionAdvice: String,
@@ -91,10 +91,10 @@ data class TelemetrySampleEntity(
 data class SettingSnapshotEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val sessionId: Long?,
-    val namespace: String, // SettingNamespace.name
+    val namespace: String,
     val settingKey: String,
     val targetPackage: String? = null,
-    val originalValue: String?, // null means setting did not exist previously
+    val originalValue: String?,
     val appliedValue: String,
     val verifiedValue: String?,
     val restored: Boolean = false,
@@ -110,17 +110,35 @@ data class SettingSnapshotEntity(
 data class OperationLogEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val timestampMs: Long = System.currentTimeMillis(),
-    val category: String, // "SHIZUKU", "OPTIMIZATION", "RESTORE", "SESSION", "AI"
+    val category: String,
     val actionTitle: String,
     val detail: String,
-    val success: Boolean
+    val success: Boolean,
+    val permissionStatus: String = "N/A",
+    val previousValue: String? = null,
+    val newValue: String? = null,
+    val errorInfo: String? = null
+)
+
+@Entity(
+    tableName = "profile_history",
+    indices = [Index("appliedAtMs")]
+)
+data class ProfileHistoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val appliedAtMs: Long = System.currentTimeMillis(),
+    val profileType: String,
+    val targetPackage: String?,
+    val appliedCount: Int,
+    val totalCount: Int,
+    val summary: String
 )
 
 @Entity(tableName = "ai_messages")
 data class AiMessageEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
-    val role: String, // "user" or "assistant"
+    val role: String,
     val content: String,
-    val mode: String, // "local" or "api"
+    val mode: String,
     val timestampMs: Long = System.currentTimeMillis()
 )

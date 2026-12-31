@@ -71,8 +71,22 @@ class DomainEnginesTest {
             hasDndAccess = false,
             sdkInt = 36
         )
-        assertTrue(shizukuPlan.actions.any { it.key == "peak_refresh_rate" && it.desiredValue == "144" && it.isSupported })
+        assertTrue(shizukuPlan.actions.any { it.key == "peak_refresh_rate" && it.desiredValue == "120" && it.isSupported })
         assertTrue(shizukuPlan.actions.any { it.key == "game_mode" && it.desiredValue == "performance" && it.isSupported })
+
+        val highPerfPlan = OptimizationPlanner.buildPlan(
+            profile = PerformanceProfileType.HIGH_PERFORMANCE,
+            targetPackage = "com.krafton.bgmilite",
+            deviceInfo = realmeP4Mock,
+            shizukuReady = true,
+            hasWriteSettings = false,
+            hasDndAccess = true,
+            customOptions = com.fpsmaster.ai.domain.model.CustomOptimizationOptions(downscaleRatio = 0.85f),
+            sdkInt = 36
+        )
+        assertTrue(highPerfPlan.actions.any { it.key == "peak_refresh_rate" && it.desiredValue == "144" && it.isSupported })
+        assertTrue(highPerfPlan.actions.any { it.key == "game_downscale" && it.desiredValue == "downscale:0.85" && it.isSupported })
+        assertTrue(highPerfPlan.actions.any { it.key == "dnd_priority" && it.isSupported })
     }
 
     @Test

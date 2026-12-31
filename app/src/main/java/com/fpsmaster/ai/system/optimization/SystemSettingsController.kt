@@ -2,6 +2,7 @@ package com.fpsmaster.ai.system.optimization
 
 import android.app.NotificationManager
 import android.content.Context
+import android.os.Build
 import android.provider.Settings
 import com.fpsmaster.ai.data.db.OperationLogDao
 import com.fpsmaster.ai.data.db.OperationLogEntity
@@ -17,9 +18,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * Safe, reversible settings controller.
- * Always follows: Read original -> Validate capability -> Save snapshot -> Apply -> Verify read-back.
- * Restores exact previous values (or deletes keys that previously did not exist) on session end.
+ * Idempotent, reversible settings controller.
+ * - Skips redundant writes if current OS value already matches desired value.
+ * - Records previousValue, newValue, permissionStatus, and errorInfo in OperationLogEntity.
+ * - Supports Android 12–17 per-app Game Mode downscale + mode reset.
  */
 class SystemSettingsController(
     context: Context,
@@ -42,6 +44,16 @@ class SystemSettingsController(
         val outcomes = mutableListOf<OperationApplyOutcome>()
         for (action in plan.actions) {
             if (!action.isSupported) {
+                logOp(
+                    category = "OPTIMIZATION",
+                    title = action.label,
+                    detail = "Skipped: ${action.statusNote}",
+                    success = false,
+                    permissionStatus = "Missing (${action.requiresPermissionLabel})",
+                    previousValue = null,
+                    newValue = action.desiredValue,
+                    errorInfo = action.statusNote
+                )
                 outcomes += OperationApplyOutcome(
                     action = action,
                     originalValue = null,
@@ -60,20 +72,32 @@ class SystemSettingsController(
         action: OptimizationAction,
         sessionId: Long?
     ): OperationApplyOutcome = withContext(Dispatchers.IO) {
-        // 1. Read original value BEFORE touching anything
         val originalValue = readCurrentValue(action.namespace, action.key, action.targetPackage)
+        val permStatus = when (action.namespace) {
+            SettingNamespace.ANDROID_SYSTEM -> if (canWriteSystemSettings()) "WRITE_SETTINGS Granted" else "Denied"
+            SettingNamespace.ANDROID_DND -> if (hasDndAccess()) "DND Access Granted" else "Denied"
+            SettingNamespace.SHIZUKU_SYSTEM,
+            SettingNamespace.SHIZUKU_GLOBAL,
+            SettingNamespace.SHIZUKU_GAME_MODE -> if (shizukuManager.isReady) "Shizuku Authorized" else "Not Authorized"
+        }
 
-        // 2. Apply setting
+        // Idempotency guard: avoid repeatedly executing commands if already applied!
+        if (originalValue != null && valuesMatch(action.key, originalValue, action.desiredValue)) {
+            val msg = "Already set to '$originalValue' — skipped redundant write."
+            logOp("OPTIMIZATION", action.label, msg, true, permStatus, originalValue, action.desiredValue, null)
+            return@withContext OperationApplyOutcome(action, originalValue, originalValue, true, msg)
+        }
+
         val applyResult = when (action.namespace) {
             SettingNamespace.ANDROID_SYSTEM -> applyViaWriteSettings(action.key, action.desiredValue)
             SettingNamespace.SHIZUKU_SYSTEM -> applyViaShizukuSettings("system", action.key, action.desiredValue)
             SettingNamespace.SHIZUKU_GLOBAL -> applyViaShizukuSettings("global", action.key, action.desiredValue)
             SettingNamespace.ANDROID_DND -> applyDnd(action.desiredValue)
-            SettingNamespace.SHIZUKU_GAME_MODE -> applyGameMode(action.targetPackage, action.desiredValue)
+            SettingNamespace.SHIZUKU_GAME_MODE -> applyGameModeAction(action.key, action.targetPackage, action.desiredValue)
         }
 
         if (!applyResult.first) {
-            logOp("OPTIMIZATION", action.label, "Failed: ${applyResult.second}", false)
+            logOp("OPTIMIZATION", action.label, "Failed: ${applyResult.second}", false, permStatus, originalValue, action.desiredValue, applyResult.second)
             return@withContext OperationApplyOutcome(
                 action = action,
                 originalValue = originalValue,
@@ -83,10 +107,8 @@ class SystemSettingsController(
             )
         }
 
-        // 3. Verify resulting value
         val verified = readCurrentValue(action.namespace, action.key, action.targetPackage)
 
-        // 4. Persist snapshot ONLY after applying (so restore knows exact pre-change state)
         if (action.canRestore) {
             snapshotDao.insert(
                 SettingSnapshotEntity(
@@ -101,14 +123,13 @@ class SystemSettingsController(
             )
         }
 
-        val verifiedOk = verified == null || verified.contains(action.desiredValue, ignoreCase = true) ||
-            (action.key == "peak_refresh_rate" && verified.toFloatOrNull() == action.desiredValue.toFloatOrNull())
+        val verifiedOk = verified == null || valuesMatch(action.key, verified, action.desiredValue)
         val msg = if (verifiedOk) {
-            "Applied & verified (${verified ?: action.desiredValue}). Original: ${originalValue ?: "unset"}"
+            "Applied & verified (${verified ?: action.desiredValue}). Prev: ${originalValue ?: "unset"}"
         } else {
-            "Command accepted, but OS reported '${verified}' instead of '${action.desiredValue}' (ROM may override)."
+            "Command accepted, OS reported '$verified' instead of '${action.desiredValue}' (ROM may override)."
         }
-        logOp("OPTIMIZATION", action.label, msg, true)
+        logOp("OPTIMIZATION", action.label, msg, true, permStatus, originalValue, verified ?: action.desiredValue, if (verifiedOk) null else "ROM value mismatch")
 
         OperationApplyOutcome(
             action = action,
@@ -129,8 +150,52 @@ class SystemSettingsController(
     }
 
     suspend fun restoreAllPending(): RestoreOutcome = withContext(Dispatchers.IO) {
-        val pending = snapshotDao.getPendingRestores()
-        restoreSnapshots(pending)
+        restoreSnapshots(snapshotDao.getPendingRestores())
+    }
+
+    suspend fun resetGameModeForPackage(pkg: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        restoreGameMode(pkg, null)
+    }
+
+    suspend fun applyQuickRefreshRate(hz: Float, sessionId: Long?): OperationApplyOutcome {
+        val hzText = if (hz % 1f == 0f) hz.toInt().toString() else "%.1f".format(hz)
+        val useShizuku = shizukuManager.isReady
+        val action = OptimizationAction(
+            key = "peak_refresh_rate",
+            label = "Refresh Rate → ${hzText}Hz",
+            explanation = "Sets peak_refresh_rate to ${hzText}Hz (reversible).",
+            namespace = if (useShizuku) SettingNamespace.SHIZUKU_SYSTEM else SettingNamespace.ANDROID_SYSTEM,
+            desiredValue = hzText,
+            isSupported = useShizuku || canWriteSystemSettings(),
+            requiresPermissionLabel = if (useShizuku) "Shizuku" else "Modify System Settings"
+        )
+        return applyAction(action, sessionId)
+    }
+
+    suspend fun applyQuickBrightnessPercent(percent: Int, sessionId: Long?): OperationApplyOutcome {
+        val raw = ((percent.coerceIn(10, 100) / 100f) * 255f).toInt().coerceIn(20, 255)
+        val useWrite = canWriteSystemSettings()
+        val action = OptimizationAction(
+            key = "screen_brightness",
+            label = "Brightness → $percent%",
+            explanation = "Sets screen brightness to $percent% ($raw/255).",
+            namespace = if (useWrite) SettingNamespace.ANDROID_SYSTEM else SettingNamespace.SHIZUKU_SYSTEM,
+            desiredValue = raw.toString(),
+            isSupported = useWrite || shizukuManager.isReady,
+            requiresPermissionLabel = "Modify System Settings or Shizuku"
+        )
+        return applyAction(action, sessionId)
+    }
+
+    private fun valuesMatch(key: String, current: String, desired: String): Boolean {
+        if (current.equals(desired, ignoreCase = true)) return true
+        if (key == "peak_refresh_rate" || key == "min_refresh_rate" || key.endsWith("_scale")) {
+            val c = current.toFloatOrNull()
+            val d = desired.toFloatOrNull()
+            if (c != null && d != null && kotlin.math.abs(c - d) < 0.05f) return true
+        }
+        if (key == "game_mode" && current.contains(desired, ignoreCase = true)) return true
+        return false
     }
 
     private suspend fun restoreSnapshots(snapshots: List<SettingSnapshotEntity>): RestoreOutcome {
@@ -142,7 +207,6 @@ class SystemSettingsController(
         var failed = 0
         val details = mutableListOf<String>()
 
-        // Restore in reverse order (LIFO) so overlapping edits revert cleanly
         for (snap in snapshots.asReversed()) {
             val ns = runCatching { SettingNamespace.valueOf(snap.namespace) }.getOrNull()
             if (ns == null) {
@@ -161,65 +225,40 @@ class SystemSettingsController(
             if (ok) {
                 restored++
                 snapshotDao.update(
-                    snap.copy(
-                        restored = true,
-                        restoreError = null,
-                        restoredAtMs = System.currentTimeMillis()
-                    )
+                    snap.copy(restored = true, restoreError = null, restoredAtMs = System.currentTimeMillis())
                 )
                 details += "Restored ${snap.settingKey} → ${snap.originalValue ?: "default"}"
-                logOp("RESTORE", "Restored ${snap.settingKey}", msg, true)
+                logOp("RESTORE", "Restored ${snap.settingKey}", msg, true, "Active", snap.appliedValue, snap.originalValue ?: "default", null)
             } else {
                 failed++
                 snapshotDao.update(snap.copy(restoreError = msg))
                 details += "Failed to restore ${snap.settingKey}: $msg"
-                logOp("RESTORE", "Restore failed: ${snap.settingKey}", msg, false)
+                logOp("RESTORE", "Restore failed: ${snap.settingKey}", msg, false, "Check Permission", snap.appliedValue, snap.originalValue, msg)
             }
         }
 
         return RestoreOutcome(snapshots.size, restored, failed, details)
     }
 
-    private suspend fun readCurrentValue(
+    suspend fun readCurrentValue(
         namespace: SettingNamespace,
         key: String,
         targetPackage: String?
     ): String? = when (namespace) {
-        SettingNamespace.ANDROID_SYSTEM -> runCatching {
-            Settings.System.getString(contentResolver, key)
-        }.getOrNull()
-
+        SettingNamespace.ANDROID_SYSTEM -> runCatching { Settings.System.getString(contentResolver, key) }.getOrNull()
         SettingNamespace.SHIZUKU_SYSTEM -> {
-            val res = shizukuManager.executeAllowedCommand(
-                actionTitle = "Read system/$key",
-                args = arrayOf("settings", "get", "system", key),
-                timeoutMs = 2000L,
-                recordLog = false
-            )
+            val res = shizukuManager.executeAllowedCommand("Read system/$key", arrayOf("settings", "get", "system", key), 2000L, recordLog = false)
             if (res.isSuccess) res.stdout.takeIf { it.isNotBlank() && it != "null" } else null
         }
-
         SettingNamespace.SHIZUKU_GLOBAL -> {
-            val res = shizukuManager.executeAllowedCommand(
-                actionTitle = "Read global/$key",
-                args = arrayOf("settings", "get", "global", key),
-                timeoutMs = 2000L,
-                recordLog = false
-            )
+            val res = shizukuManager.executeAllowedCommand("Read global/$key", arrayOf("settings", "get", "global", key), 2000L, recordLog = false)
             if (res.isSuccess) res.stdout.takeIf { it.isNotBlank() && it != "null" } else null
         }
-
         SettingNamespace.ANDROID_DND -> notificationManager.currentInterruptionFilter.toString()
-
         SettingNamespace.SHIZUKU_GAME_MODE -> {
             if (targetPackage.isNullOrBlank()) null
             else {
-                val res = shizukuManager.executeAllowedCommand(
-                    actionTitle = "Read game mode ($targetPackage)",
-                    args = arrayOf("cmd", "game", "mode", targetPackage),
-                    timeoutMs = 2500L,
-                    recordLog = false
-                )
+                val res = shizukuManager.executeAllowedCommand("Read game mode ($targetPackage)", arrayOf("cmd", "game", "mode", targetPackage), 2500L, recordLog = false)
                 if (res.isSuccess) res.stdout.trim().takeIf { it.isNotBlank() } else null
             }
         }
@@ -236,9 +275,8 @@ class SystemSettingsController(
     private fun restoreWriteSettings(key: String, original: String?): Pair<Boolean, String> {
         if (!canWriteSystemSettings()) return false to "Modify System Settings permission revoked."
         return runCatching {
-            if (original == null) {
-                true to "Original value was unset (no overwrite applied)."
-            } else {
+            if (original == null) true to "Original value was unset."
+            else {
                 val ok = Settings.System.putString(contentResolver, key, original)
                 if (ok) true to "Reverted $key to $original" else false to "OS rejected revert of $key"
             }
@@ -246,46 +284,37 @@ class SystemSettingsController(
     }
 
     private suspend fun applyViaShizukuSettings(ns: String, key: String, value: String): Pair<Boolean, String> {
-        val res = shizukuManager.executeAllowedCommand(
-            actionTitle = "Apply $ns/$key = $value",
-            args = arrayOf("settings", "put", ns, key, value),
-            timeoutMs = 3000L
-        )
+        val res = shizukuManager.executeAllowedCommand("Apply $ns/$key = $value", arrayOf("settings", "put", ns, key, value), 3000L)
         return if (res.isSuccess) true to "OK" else false to (res.rejectionReason.ifBlank { res.stderr.ifBlank { "Exit ${res.exitCode}" } })
     }
 
     private suspend fun restoreShizukuSetting(ns: String, key: String, original: String?): Pair<Boolean, String> {
-        val args = if (original == null) {
-            arrayOf("settings", "delete", ns, key)
-        } else {
-            arrayOf("settings", "put", ns, key, original)
-        }
-        val res = shizukuManager.executeAllowedCommand(
-            actionTitle = "Restore $ns/$key",
-            args = args,
-            timeoutMs = 3000L
-        )
+        val args = if (original == null) arrayOf("settings", "delete", ns, key) else arrayOf("settings", "put", ns, key, original)
+        val res = shizukuManager.executeAllowedCommand("Restore $ns/$key", args, 3000L)
         return if (res.isSuccess) true to "Restored" else false to (res.stderr.ifBlank { "Exit ${res.exitCode}" })
     }
 
-    private suspend fun applyGameMode(pkg: String?, mode: String): Pair<Boolean, String> {
+    private suspend fun applyGameModeAction(key: String, pkg: String?, desiredValue: String): Pair<Boolean, String> {
         if (pkg.isNullOrBlank()) return false to "No target package selected."
-        val res = shizukuManager.executeAllowedCommand(
-            actionTitle = "Game Mode → $mode ($pkg)",
-            args = arrayOf("cmd", "game", "mode", mode, pkg),
-            timeoutMs = 3500L
-        )
-        return if (res.isSuccess) true to res.stdout.ifBlank { "Applied $mode" }
+        if (key == "game_downscale" || desiredValue.startsWith("downscale:")) {
+            val ratio = desiredValue.removePrefix("downscale:")
+            val args = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                arrayOf("cmd", "game", "set", "--mode", "2", "--downscale", ratio, pkg)
+            } else {
+                arrayOf("cmd", "game", "downscale", ratio, pkg)
+            }
+            val res = shizukuManager.executeAllowedCommand("Per-App Render Scale $ratio ($pkg)", args, 3500L)
+            return if (res.isSuccess) true to res.stdout.ifBlank { "Applied downscale $ratio" }
+            else false to res.stderr.ifBlank { res.stdout.ifBlank { "Exit ${res.exitCode}" } }
+        }
+        val res = shizukuManager.executeAllowedCommand("Game Mode → $desiredValue ($pkg)", arrayOf("cmd", "game", "mode", desiredValue, pkg), 3500L)
+        return if (res.isSuccess) true to res.stdout.ifBlank { "Applied $desiredValue" }
         else false to res.stderr.ifBlank { res.stdout.ifBlank { "Exit ${res.exitCode}" } }
     }
 
     private suspend fun restoreGameMode(pkg: String?, original: String?): Pair<Boolean, String> {
         if (pkg.isNullOrBlank()) return true to "No package to reset."
-        val res = shizukuManager.executeAllowedCommand(
-            actionTitle = "Reset Game Mode ($pkg)",
-            args = arrayOf("cmd", "game", "reset", pkg),
-            timeoutMs = 3500L
-        )
+        val res = shizukuManager.executeAllowedCommand("Reset Game Mode ($pkg)", arrayOf("cmd", "game", "reset", pkg), 3500L)
         return if (res.isSuccess) true to "Reset Game Mode for $pkg (was ${original ?: "default"})"
         else false to res.stderr.ifBlank { "Exit ${res.exitCode}" }
     }
@@ -303,8 +332,7 @@ class SystemSettingsController(
     fun isDndEnabled(): Boolean =
         notificationManager.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL
 
-    private fun applyDnd(mode: String): Pair<Boolean, String> =
-        toggleDnd(mode != "all" && mode != "off")
+    private fun applyDnd(mode: String): Pair<Boolean, String> = toggleDnd(mode != "all" && mode != "off")
 
     private fun restoreDnd(original: String?): Pair<Boolean, String> {
         if (!hasDndAccess()) return false to "DND access revoked."
@@ -315,13 +343,26 @@ class SystemSettingsController(
         }.getOrElse { false to (it.message ?: "DND restore error") }
     }
 
-    private suspend fun logOp(category: String, title: String, detail: String, success: Boolean) {
+    private suspend fun logOp(
+        category: String,
+        title: String,
+        detail: String,
+        success: Boolean,
+        permissionStatus: String,
+        previousValue: String?,
+        newValue: String?,
+        errorInfo: String?
+    ) {
         operationLogDao.insert(
             OperationLogEntity(
                 category = category,
                 actionTitle = title,
                 detail = detail,
-                success = success
+                success = success,
+                permissionStatus = permissionStatus,
+                previousValue = previousValue,
+                newValue = newValue,
+                errorInfo = errorInfo
             )
         )
     }

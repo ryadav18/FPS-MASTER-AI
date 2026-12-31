@@ -72,5 +72,9 @@ class FpsParserTest {
         val temp = FpsParser.parseThermalServiceMaxTempC(dump)
         assertNotNull(temp)
         assertEquals(54.2f, temp!!, 0.05f)
+        val zones = FpsParser.parseThermalZones(dump)
+        assertEquals(2, zones.size)
+        assertEquals("CPU", zones[0].typeLabel)
+        assertEquals("Skin", zones[1].typeLabel)
     }
 }

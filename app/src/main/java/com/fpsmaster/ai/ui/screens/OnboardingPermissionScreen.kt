@@ -118,8 +118,16 @@ fun OnboardingPermissionScreen(
                     Text(current.whyNeeded, style = MaterialTheme.typography.bodyMedium)
 
                     Spacer(Modifier.height(10.dp))
-                    Text("Dependent features", style = MaterialTheme.typography.labelMedium, color = FpsColors.Cyan)
+                    Text("What the app will access / dependent features", style = MaterialTheme.typography.labelMedium, color = FpsColors.Cyan)
                     Text(current.dependentFeatures, style = MaterialTheme.typography.bodyMedium)
+
+                    Spacer(Modifier.height(10.dp))
+                    Text("What happens if denied", style = MaterialTheme.typography.labelMedium, color = FpsColors.Amber)
+                    Text(
+                        if (current.isMandatory) "Auto Gaming Mode or active session notifications cannot operate reliably; manual dashboard tools stay available."
+                        else "Only this optional feature stays disabled — all other FPS MASTER AI features continue normally.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
 
                     Spacer(Modifier.height(10.dp))
                     Text("How to grant", style = MaterialTheme.typography.labelMedium, color = FpsColors.Emerald)

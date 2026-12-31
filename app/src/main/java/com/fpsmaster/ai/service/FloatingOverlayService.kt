@@ -38,17 +38,21 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Brightness6
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DoNotDisturbOn
-import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Screenshot
-import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -81,6 +85,9 @@ import com.fpsmaster.ai.MainActivity
 import com.fpsmaster.ai.R
 import com.fpsmaster.ai.domain.model.OverlayEdge
 import com.fpsmaster.ai.domain.model.PerformanceProfileType
+import com.fpsmaster.ai.domain.model.TelemetrySnapshot
+import com.fpsmaster.ai.ui.components.CircularSpeedometerGauge
+import com.fpsmaster.ai.ui.components.GaugeColors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -93,9 +100,12 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
- * Collapsible edge-mounted glassmorphic floating gaming control panel.
- * Supports left/right edge docking, dragging to reposition, spring expand/collapse animation,
- * live real telemetry, profile selector, DND toggle, screenshot & recorder shortcuts.
+ * Upgraded v2.0.0 Edge-Mounted Glassmorphic Floating Gaming Overlay:
+ * - Vertical compact edge pill (draggable, snaps left/right, minimal obstruction).
+ * - Expanded panel with FPS MASTER AI header, current game name, Gaming Mode status,
+ *   THREE live animated circular speedometers (CPU / GPU / FPS),
+ *   Temp / RAM / Refresh Rate / Session Duration strip,
+ *   and 8 fully functional quick action icons.
  */
 class FloatingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner {
 
@@ -154,6 +164,7 @@ class FloatingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, S
         val dm = resources.displayMetrics
         val screenWidth = dm.widthPixels
         val screenHeight = dm.heightPixels
+        val supportedRates = container.telemetryCollector.readDeviceInfo().supportedRefreshRatesHz.ifEmpty { listOf(60f) }
 
         overlayParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -163,8 +174,8 @@ class FloatingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, S
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = screenWidth - 200
+            gravity = Gravity.TOP or Gravity.END
+            x = 0
             y = (screenHeight * 0.28f).roundToInt()
         }
 
@@ -189,13 +200,16 @@ class FloatingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, S
                 val session by container.sessionManager.activeSession.collectAsState()
                 var expanded by remember { mutableStateOf(false) }
                 var dndOn by remember { mutableStateOf(container.settingsController.isDndEnabled()) }
+                var brightnessStep by remember { mutableIntStateOf(75) }
+                var hzIdx by remember { mutableIntStateOf(supportedRates.lastIndex.coerceAtLeast(0)) }
                 var statusToast by remember { mutableStateOf<String?>(null) }
 
-                FloatingPanelContent(
+                FloatingPanelV2(
                     expanded = expanded,
                     overlayAlpha = settings.overlayAlpha,
                     overlayEdge = settings.overlayEdge,
                     telemetry = telemetry,
+                    gameName = session.gameName ?: "Ready · No Active Game",
                     activeProfile = session.profileType,
                     autoModeOn = settings.autoGamingModeEnabled,
                     dndEnabled = dndOn,
@@ -209,7 +223,7 @@ class FloatingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, S
                             (overlayParams.x + dx.roundToInt()).coerceIn(0, screenWidth / 2)
                         }
                         overlayParams.y = (overlayParams.y + dy.roundToInt())
-                            .coerceIn(80, screenHeight - 220)
+                            .coerceIn(72, screenHeight - 240)
                         composeView?.let { runCatching { windowManager.updateViewLayout(it, overlayParams) } }
                     },
                     onDragEnd = {
@@ -223,40 +237,60 @@ class FloatingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, S
                             )
                         }
                     },
-                    onToggleAutoMode = {
+                    onToggleGamingMode = {
                         scope.launch(Dispatchers.IO) {
                             val next = !settings.autoGamingModeEnabled
                             container.preferences.setAutoGamingMode(next)
                             if (next) GameMonitorService.start(this@FloatingOverlayService)
                             else GameMonitorService.stop(this@FloatingOverlayService)
                             launch(Dispatchers.Main) {
-                                statusToast = if (next) "Auto Mode ON" else "Auto Mode OFF"
+                                statusToast = if (next) "Gaming Mode Monitor ON" else "Gaming Mode Monitor OFF"
                             }
                         }
                     },
-                    onSelectProfile = { profile ->
+                    onCycleProfile = {
+                        val entries = listOf(
+                            PerformanceProfileType.BALANCED,
+                            PerformanceProfileType.PERFORMANCE,
+                            PerformanceProfileType.HIGH_PERFORMANCE,
+                            PerformanceProfileType.BATTERY_SAVER
+                        )
+                        val nextIdx = (entries.indexOf(session.profileType) + 1) % entries.size
+                        val nextProfile = entries[nextIdx]
                         scope.launch(Dispatchers.IO) {
                             val outcomes = container.sessionManager.applyManualProfile(
-                                profile = profile,
+                                profile = nextProfile,
                                 targetPackage = session.packageName
                             )
                             val okCount = outcomes.count { it.success }
                             launch(Dispatchers.Main) {
-                                statusToast = "${profile.shortName}: $okCount/${outcomes.size} applied"
+                                statusToast = "${nextProfile.displayName}: $okCount/${outcomes.size} applied"
                             }
                         }
                     },
-                    onScreenshot = {
-                        scope.launch {
-                            val (ok, msg) = container.mediaActions.takeScreenshotViaShizuku()
-                            statusToast = if (ok) "Screenshot saved!" else msg.take(65)
-                            Toast.makeText(this@FloatingOverlayService, msg, Toast.LENGTH_SHORT).show()
+                    onCycleBrightness = {
+                        brightnessStep = when {
+                            brightnessStep < 45 -> 60
+                            brightnessStep < 75 -> 85
+                            brightnessStep < 95 -> 100
+                            else -> 35
+                        }
+                        scope.launch(Dispatchers.IO) {
+                            val res = container.settingsController.applyQuickBrightnessPercent(brightnessStep, session.sessionId)
+                            launch(Dispatchers.Main) {
+                                statusToast = if (res.success) "Brightness → $brightnessStep%" else res.message.take(64)
+                            }
                         }
                     },
-                    onScreenRecord = {
-                        val (ok, msg) = container.mediaActions.launchScreenRecorderShortcut()
-                        statusToast = if (ok) "Recorder opened" else "Use Quick Settings recorder"
-                        if (!ok) Toast.makeText(this@FloatingOverlayService, msg, Toast.LENGTH_LONG).show()
+                    onCycleRefreshRate = {
+                        hzIdx = (hzIdx + 1) % supportedRates.size
+                        val targetHz = supportedRates[hzIdx]
+                        scope.launch(Dispatchers.IO) {
+                            val res = container.settingsController.applyQuickRefreshRate(targetHz, session.sessionId)
+                            launch(Dispatchers.Main) {
+                                statusToast = if (res.success) "Refresh → ${targetHz.toInt()}Hz (req)" else res.message.take(64)
+                            }
+                        }
                     },
                     onToggleDnd = {
                         val (ok, msg) = container.settingsController.toggleDnd(!dndOn)
@@ -268,7 +302,27 @@ class FloatingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, S
                             Toast.makeText(this@FloatingOverlayService, msg, Toast.LENGTH_SHORT).show()
                         }
                     },
-                    onOpenApp = {
+                    onPingTest = {
+                        statusToast = "Measuring TCP RTT…"
+                        scope.launch {
+                            val net = container.networkMonitor.measureTcpLatency(probes = 3)
+                            statusToast = if (net.pingAvgMs != null) {
+                                "${net.transportLabel}: %.0f ms (jitter %.0f ms, loss %.0f%%)".format(
+                                    net.pingAvgMs, net.jitterMs ?: 0f, net.packetLossPct ?: 0f
+                                )
+                            } else {
+                                "${net.transportLabel}: ${net.stabilityLabel}"
+                            }
+                        }
+                    },
+                    onScreenshot = {
+                        scope.launch {
+                            val (ok, msg) = container.mediaActions.takeScreenshotViaShizuku()
+                            statusToast = if (ok) "Screenshot saved!" else msg.take(64)
+                            Toast.makeText(this@FloatingOverlayService, msg, Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onExpandDashboard = {
                         val open = Intent(this@FloatingOverlayService, MainActivity::class.java).apply {
                             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
                         }
@@ -276,9 +330,7 @@ class FloatingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, S
                         expanded = false
                     },
                     onClose = {
-                        scope.launch(Dispatchers.IO) {
-                            container.preferences.setOverlayEnabled(false)
-                        }
+                        scope.launch(Dispatchers.IO) { container.preferences.setOverlayEnabled(false) }
                         stopSelf()
                     }
                 )
@@ -317,7 +369,7 @@ class FloatingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, S
         return NotificationCompat.Builder(this, FpsMasterApp.CHANNEL_SESSION)
             .setSmallIcon(R.drawable.ic_stat_fps)
             .setContentTitle("FPS MASTER AI Overlay Active")
-            .setContentText("Tap handle on screen edge to expand gaming controls")
+            .setContentText("Tap vertical edge pill to open live gaming speedometers & controls")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openPending)
@@ -326,9 +378,7 @@ class FloatingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, S
 
     override fun onDestroy() {
         telemetryJob?.cancel()
-        composeView?.let {
-            runCatching { windowManager.removeView(it) }
-        }
+        composeView?.let { runCatching { windowManager.removeView(it) } }
         composeView = null
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
@@ -344,11 +394,12 @@ class FloatingOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, S
 }
 
 @Composable
-private fun FloatingPanelContent(
+private fun FloatingPanelV2(
     expanded: Boolean,
     overlayAlpha: Float,
     overlayEdge: OverlayEdge,
-    telemetry: com.fpsmaster.ai.domain.model.TelemetrySnapshot,
+    telemetry: TelemetrySnapshot,
+    gameName: String,
     activeProfile: PerformanceProfileType,
     autoModeOn: Boolean,
     dndEnabled: Boolean,
@@ -356,41 +407,44 @@ private fun FloatingPanelContent(
     onToggleExpand: () -> Unit,
     onDrag: (Float, Float) -> Unit,
     onDragEnd: () -> Unit,
-    onToggleAutoMode: () -> Unit,
-    onSelectProfile: (PerformanceProfileType) -> Unit,
-    onScreenshot: () -> Unit,
-    onScreenRecord: () -> Unit,
+    onToggleGamingMode: () -> Unit,
+    onCycleProfile: () -> Unit,
+    onCycleBrightness: () -> Unit,
+    onCycleRefreshRate: () -> Unit,
     onToggleDnd: () -> Unit,
-    onOpenApp: () -> Unit,
+    onPingTest: () -> Unit,
+    onScreenshot: () -> Unit,
+    onExpandDashboard: () -> Unit,
     onClose: () -> Unit
 ) {
     val cyan = Color(0xFF00E5FF)
     val red = Color(0xFFFF2E54)
-    val surface = Color(0xFF0A0F1A).copy(alpha = overlayAlpha)
+    val surface = Color(0xFF080C16).copy(alpha = overlayAlpha)
     val borderBrush = Brush.linearGradient(
-        listOf(cyan.copy(alpha = 0.7f), red.copy(alpha = 0.45f))
+        listOf(cyan.copy(alpha = 0.72f), red.copy(alpha = 0.48f))
     )
 
     AnimatedContent(
         targetState = expanded,
         transitionSpec = {
             (fadeIn(spring(stiffness = Spring.StiffnessMediumLow)) +
-                scaleIn(spring(dampingRatio = Spring.DampingRatioMediumBouncy), initialScale = 0.85f)) togetherWith
-                (fadeOut() + scaleOut(targetScale = 0.85f))
+                scaleIn(spring(dampingRatio = Spring.DampingRatioMediumBouncy), initialScale = 0.86f)) togetherWith
+                (fadeOut() + scaleOut(targetScale = 0.86f))
         },
-        label = "overlayExpand"
+        label = "overlayExpandV2"
     ) { isExpanded ->
         if (!isExpanded) {
+            // Compact vertical edge pill
             val pillShape = if (overlayEdge == OverlayEdge.RIGHT) {
-                RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp)
+                RoundedCornerShape(topStart = 18.dp, bottomStart = 18.dp)
             } else {
-                RoundedCornerShape(topEnd = 20.dp, bottomEnd = 20.dp)
+                RoundedCornerShape(topEnd = 18.dp, bottomEnd = 18.dp)
             }
             Column(
                 modifier = Modifier
                     .clip(pillShape)
                     .background(surface)
-                    .border(1.2.dp, borderBrush, pillShape)
+                    .border(1.3.dp, borderBrush, pillShape)
                     .pointerInput(Unit) {
                         detectDragGestures(
                             onDragEnd = { onDragEnd() },
@@ -401,42 +455,54 @@ private fun FloatingPanelContent(
                         )
                     }
                     .clickable { onToggleExpand() }
-                    .padding(horizontal = 10.dp, vertical = 12.dp),
+                    .padding(horizontal = 8.dp, vertical = 14.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(if (autoModeOn) Color(0xFF00E676) else cyan)
+                )
+                Spacer(Modifier.height(6.dp))
                 Icon(
                     imageVector = Icons.Rounded.Bolt,
-                    contentDescription = "Open gaming panel",
+                    contentDescription = "Expand gaming panel",
                     tint = cyan,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(16.dp)
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = telemetry.fps.formatOrNA { "%.0f".format(it) }.let {
-                        if (it == "Not Available") "HUD" else it
-                    },
+                    text = telemetry.fps.valueOrNull()?.let { "%.0f".format(it) } ?: "FPS",
                     color = Color.White,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Black
                 )
                 Text(
-                    text = telemetry.batteryTempC.formatOrNA { "%.0f°".format(it) }.replace("Not Available", "--"),
+                    text = telemetry.batteryTempC.valueOrNull()?.let { "%.0f°".format(it) } ?: "--",
                     color = Color(0xFFFFB300),
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.SemiBold
+                    fontSize = 8.5.sp,
+                    fontWeight = FontWeight.Bold
                 )
             }
         } else {
-            val cardShape = RoundedCornerShape(18.dp)
+            val cardShape = RoundedCornerShape(20.dp)
+            val cpuVal = telemetry.cpuUsagePercent.valueOrNull()
+            val gpuVal = telemetry.gpuUsagePercent.valueOrNull()
+            val fpsVal = telemetry.fps.valueOrNull()
+            val maxHz = telemetry.supportedRefreshRatesHz.maxOrNull() ?: 60f
+            val secs = telemetry.sessionDurationMs / 1000L
+            val durText = if (secs > 0) "%02d:%02d".format(secs / 60, secs % 60) else "--:--"
+
             Column(
                 modifier = Modifier
-                    .width(262.dp)
+                    .width(292.dp)
                     .clip(cardShape)
                     .background(surface)
-                    .border(1.2.dp, borderBrush, cardShape)
+                    .border(1.3.dp, borderBrush, cardShape)
                     .padding(12.dp)
             ) {
-                // Header with drag handle
+                // Top section: logo, current game, mode status, drag handle
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -452,184 +518,153 @@ private fun FloatingPanelContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                         Box(
                             modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(if (autoModeOn) Color(0xFF00E676) else cyan)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "FPS MASTER AI",
-                            color = Color.White,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = 0.8.sp
-                        )
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Icon(
-                            imageVector = Icons.Rounded.OpenInNew,
-                            contentDescription = "Open App",
-                            tint = Color.LightGray,
-                            modifier = Modifier
-                                .size(22.dp)
-                                .clickable { onOpenApp() }
-                                .padding(2.dp)
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Collapse",
-                            tint = red,
-                            modifier = Modifier
-                                .size(22.dp)
-                                .clickable { onToggleExpand() }
-                                .padding(2.dp)
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(10.dp))
-
-                // Real telemetry row (never fake values)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    MiniMetric(
-                        label = "FPS",
-                        value = telemetry.fps.formatOrNA { "%.0f".format(it) }.replace("Not Available", "N/A"),
-                        accent = cyan,
-                        modifier = Modifier.weight(1f)
-                    )
-                    MiniMetric(
-                        label = "CPU",
-                        value = telemetry.cpuUsagePercent.formatOrNA { "%.0f%%".format(it) }.replace("Not Available", "N/A"),
-                        accent = Color(0xFF7C4DFF),
-                        modifier = Modifier.weight(1f)
-                    )
-                    MiniMetric(
-                        label = "RAM",
-                        value = telemetry.ramUsedPercent.formatOrNA { "%.0f%%".format(it) }.replace("Not Available", "N/A"),
-                        accent = Color(0xFF00E676),
-                        modifier = Modifier.weight(1f)
-                    )
-                    MiniMetric(
-                        label = "TEMP",
-                        value = (telemetry.deviceTempC.valueOrNull() ?: telemetry.batteryTempC.valueOrNull())
-                            ?.let { "%.1f°".format(it) } ?: "N/A",
-                        accent = Color(0xFFFFB300),
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                Spacer(Modifier.height(10.dp))
-
-                // Profile selector row
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    listOf(
-                        PerformanceProfileType.PERFORMANCE,
-                        PerformanceProfileType.BALANCED,
-                        PerformanceProfileType.BATTERY_SAVER
-                    ).forEach { profile ->
-                        val selected = profile == activeProfile
-                        val accent = Color(profile.accentHex)
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (selected) accent.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.06f))
-                                .border(
-                                    1.dp,
-                                    if (selected) accent else Color.White.copy(alpha = 0.14f),
-                                    RoundedCornerShape(10.dp)
-                                )
-                                .clickable { onSelectProfile(profile) }
-                                .padding(vertical = 6.dp),
+                                .size(24.dp)
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(cyan.copy(alpha = 0.2f)),
                             contentAlignment = Alignment.Center
                         ) {
+                            Icon(Icons.Rounded.Bolt, contentDescription = null, tint = cyan, modifier = Modifier.size(16.dp))
+                        }
+                        Spacer(Modifier.width(7.dp))
+                        Column {
                             Text(
-                                text = profile.shortName,
-                                color = if (selected) Color.White else Color.LightGray,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
+                                text = "FPS MASTER AI",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Black,
+                                letterSpacing = 0.7.sp
+                            )
+                            Text(
+                                text = "$gameName · ${if (autoModeOn) "AUTO ON" else "MANUAL"}",
+                                color = if (autoModeOn) Color(0xFF00E676) else cyan.copy(alpha = 0.85f),
+                                fontSize = 8.5.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                            contentDescription = "Expand Dashboard",
+                            tint = Color.LightGray,
+                            modifier = Modifier.size(20.dp).clickable { onExpandDashboard() }.padding(2.dp)
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Collapse",
+                            tint = red,
+                            modifier = Modifier.size(20.dp).clickable { onToggleExpand() }.padding(2.dp)
+                        )
+                    }
                 }
 
                 Spacer(Modifier.height(10.dp))
 
-                // Action shortcuts
+                // THREE circular speedometer gauges: CPU, GPU, FPS
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
-                    OverlayActionBtn(
-                        icon = Icons.Rounded.Bolt,
-                        label = if (autoModeOn) "Auto ON" else "Auto",
-                        tint = if (autoModeOn) Color(0xFF00E676) else Color.LightGray,
-                        onClick = onToggleAutoMode
+                    CircularSpeedometerGauge(
+                        label = "CPU",
+                        value = cpuVal,
+                        maxValue = 100f,
+                        unit = "%",
+                        sourceNote = if (cpuVal != null) telemetry.cpuFrequencyMhz.valueOrNull()?.let { "${it}MHz" } ?: "proc" else "Restricted",
+                        accentColor = GaugeColors.forLoadPercent(cpuVal),
+                        size = 82.dp,
+                        strokeWidth = 6.dp,
+                        valueFontSize = 15.sp,
+                        compact = true
                     )
-                    OverlayActionBtn(
-                        icon = Icons.Rounded.Screenshot,
-                        label = "Shot",
-                        tint = cyan,
-                        onClick = onScreenshot
+                    CircularSpeedometerGauge(
+                        label = "GPU",
+                        value = gpuVal,
+                        maxValue = 100f,
+                        unit = "%",
+                        sourceNote = if (gpuVal != null) telemetry.gpuFrequencyMhz.valueOrNull()?.let { "${it}MHz" } ?: "sysfs" else "N/A",
+                        accentColor = GaugeColors.forLoadPercent(gpuVal),
+                        size = 82.dp,
+                        strokeWidth = 6.dp,
+                        valueFontSize = 15.sp,
+                        compact = true
                     )
-                    OverlayActionBtn(
-                        icon = Icons.Rounded.Videocam,
-                        label = "Record",
-                        tint = red,
-                        onClick = onScreenRecord
-                    )
-                    OverlayActionBtn(
-                        icon = Icons.Rounded.DoNotDisturbOn,
-                        label = if (dndEnabled) "DND ON" else "DND",
-                        tint = if (dndEnabled) Color(0xFFFFB300) else Color.LightGray,
-                        onClick = onToggleDnd
+                    CircularSpeedometerGauge(
+                        label = "FPS",
+                        value = fpsVal,
+                        maxValue = maxHz.coerceAtLeast(60f),
+                        unit = "fps",
+                        sourceNote = if (fpsVal != null) telemetry.fps.sourceOrReason() else "Shizuku",
+                        accentColor = GaugeColors.forFps(fpsVal, maxHz),
+                        size = 82.dp,
+                        strokeWidth = 6.dp,
+                        valueFontSize = 15.sp,
+                        compact = true
                     )
                 }
 
+                Spacer(Modifier.height(8.dp))
+
+                // Strip below gauges: Temp, RAM, Refresh Rate, Session Duration
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    StripCell("TEMP", (telemetry.deviceTempC.valueOrNull() ?: telemetry.batteryTempC.valueOrNull())?.let { "%.1f°C".format(it) } ?: "N/A", Color(0xFFFFB300), Modifier.weight(1f))
+                    StripCell("RAM", telemetry.ramUsedPercent.valueOrNull()?.let { "%.0f%%".format(it) } ?: "N/A", Color(0xFF00E676), Modifier.weight(1f))
+                    StripCell("RATE", telemetry.refreshRateHz.valueOrNull()?.let { "${it.toInt()}Hz" } ?: "N/A", cyan, Modifier.weight(1f))
+                    StripCell("TIME", durText, Color(0xFF8B5CF6), Modifier.weight(1f))
+                }
+
+                Spacer(Modifier.height(10.dp))
+
+                // 8 functional Quick Action Icons (2 rows x 4)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    QuickIconBtn(Icons.Rounded.Bolt, if (autoModeOn) "Mode ON" else "Mode", if (autoModeOn) Color(0xFF00E676) else Color.LightGray, Modifier.weight(1f), onToggleGamingMode)
+                    QuickIconBtn(Icons.Rounded.Tune, activeProfile.shortName, Color(activeProfile.accentHex), Modifier.weight(1f), onCycleProfile)
+                    QuickIconBtn(Icons.Rounded.Brightness6, "Bright", Color(0xFFFFD600), Modifier.weight(1f), onCycleBrightness)
+                    QuickIconBtn(Icons.Rounded.Speed, "Hz", cyan, Modifier.weight(1f), onCycleRefreshRate)
+                }
+                Spacer(Modifier.height(5.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    QuickIconBtn(Icons.Rounded.DoNotDisturbOn, if (dndEnabled) "DND ON" else "DND", if (dndEnabled) Color(0xFFFFB300) else Color.LightGray, Modifier.weight(1f), onToggleDnd)
+                    QuickIconBtn(Icons.Rounded.NetworkCheck, "Ping", Color(0xFF3B82F6), Modifier.weight(1f), onPingTest)
+                    QuickIconBtn(Icons.Rounded.Screenshot, "Shot", cyan, Modifier.weight(1f), onScreenshot)
+                    QuickIconBtn(Icons.AutoMirrored.Rounded.OpenInNew, "Dash", Color(0xFF8B5CF6), Modifier.weight(1f), onExpandDashboard)
+                }
+
                 if (!statusNote.isNullOrBlank()) {
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(7.dp))
                     Text(
                         text = statusNote,
-                        color = cyan.copy(alpha = 0.9f),
+                        color = cyan.copy(alpha = 0.92f),
                         fontSize = 9.sp,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
 
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
                         text = "Close Overlay",
                         color = Color(0xFFFF8A80),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier
-                            .clickable { onClose() }
-                            .padding(vertical = 2.dp, horizontal = 4.dp)
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clickable { onClose() }.padding(horizontal = 4.dp, vertical = 2.dp)
                     )
                     Text(
-                        text = "Hide",
+                        text = "Collapse",
                         color = Color.LightGray,
-                        fontSize = 10.sp,
-                        modifier = Modifier
-                            .clickable { onToggleExpand() }
-                            .padding(vertical = 2.dp, horizontal = 4.dp)
+                        fontSize = 9.5.sp,
+                        modifier = Modifier.clickable { onToggleExpand() }.padding(horizontal = 4.dp, vertical = 2.dp)
                     )
                 }
             }
@@ -638,42 +673,38 @@ private fun FloatingPanelContent(
 }
 
 @Composable
-private fun MiniMetric(
-    label: String,
-    value: String,
-    accent: Color,
-    modifier: Modifier = Modifier
-) {
+private fun StripCell(label: String, value: String, color: Color, modifier: Modifier = Modifier) {
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(9.dp))
             .background(Color.White.copy(alpha = 0.06f))
-            .padding(vertical = 6.dp, horizontal = 4.dp),
+            .padding(vertical = 5.dp, horizontal = 3.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text(text = label, color = Color(0xFF9FB0C8), fontSize = 8.sp, fontWeight = FontWeight.Bold)
-        Text(text = value, color = accent, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
+        Text(label, color = Color(0xFF94A3B8), fontSize = 7.5.sp, fontWeight = FontWeight.Bold)
+        Text(value, color = color, fontSize = 10.5.sp, fontWeight = FontWeight.Black, maxLines = 1)
     }
 }
 
 @Composable
-private fun OverlayActionBtn(
+private fun QuickIconBtn(
     icon: ImageVector,
     label: String,
     tint: Color,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     Column(
-        modifier = Modifier
-            .width(56.dp)
+        modifier = modifier
             .clip(RoundedCornerShape(10.dp))
             .background(Color.White.copy(alpha = 0.07f))
+            .border(0.6.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(10.dp))
             .clickable { onClick() }
-            .padding(vertical = 6.dp),
+            .padding(vertical = 6.dp, horizontal = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Icon(imageVector = icon, contentDescription = label, tint = tint, modifier = Modifier.size(16.dp))
         Spacer(Modifier.height(2.dp))
-        Text(text = label, color = Color.White, fontSize = 9.sp, maxLines = 1)
+        Text(text = label, color = Color.White, fontSize = 8.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }

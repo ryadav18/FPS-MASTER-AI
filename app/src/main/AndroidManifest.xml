@@ -2,8 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Optional network access: used ONLY for user-configured AI API requests -->
+    <!-- Optional network access: used ONLY for user-configured AI API requests & user-triggered ping probe -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!-- Foreground game detection (granted by user in Usage Access settings) -->
     <uses-permission
@@ -34,13 +35,21 @@
     <!-- Safety recovery check after device reboot if a gaming session was interrupted -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
-    <!-- Package visibility (Android 11+): discover Shizuku, BGMI, BGMI AIR, and launcher apps without QUERY_ALL_PACKAGES -->
+    <!-- Package visibility (Android 11+): discover Shizuku, BGMI, BGMI AIR, OEM gaming assistants & launcher apps -->
     <queries>
         <package android:name="moe.shizuku.privileged.api" />
         <package android:name="com.pubg.imobile" />
         <package android:name="com.krafton.bgmilite" />
         <package android:name="com.coloros.screenrecorder" />
         <package android:name="com.oplus.screenrecorder" />
+        <package android:name="com.oplus.games" />
+        <package android:name="com.oplus.gamespace" />
+        <package android:name="com.coloros.gamespace" />
+        <package android:name="com.coloros.gamespaceui" />
+        <package android:name="com.realme.games" />
+        <package android:name="com.heytap.gamespace" />
+        <package android:name="com.asus.gamecenter" />
+        <package android:name="com.samsung.android.game.gamehome" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
@@ -64,7 +73,7 @@
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
-            android:theme="@style/Theme.FpsMasterAI"
+            android:theme="@style/Theme.FpsMasterAI.Starting"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

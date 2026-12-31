@@ -261,16 +261,22 @@ class ShizukuManager(
             Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)
 
+        val wasPreviouslyGranted = _state.value.hasPermission
         if (!granted) {
+            if (wasPreviouslyGranted) {
+                logAudit("Shizuku Permission Revoked", "Authorization was removed externally inside Shizuku. Privileged actions halted.", false)
+                unbindUserService()
+            }
             _state.update {
                 it.copy(
-                    status = ShizukuConnectionStatus.RUNNING_UNAUTHORIZED,
+                    status = if (wasPreviouslyGranted) ShizukuConnectionStatus.PERMISSION_DENIED else ShizukuConnectionStatus.RUNNING_UNAUTHORIZED,
                     isInstalled = installed,
                     isBinderAlive = true,
                     hasPermission = false,
                     isUserServiceBound = false,
                     shizukuVersion = version,
-                    identitySummary = "Waiting for user authorization"
+                    identitySummary = if (wasPreviouslyGranted) "Permission revoked" else "Waiting for user authorization",
+                    lastError = if (wasPreviouslyGranted) "Shizuku permission was revoked. Re-authorize in Shizuku Control Center." else it.lastError
                 )
             }
             return

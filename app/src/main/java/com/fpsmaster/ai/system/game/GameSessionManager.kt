@@ -9,10 +9,12 @@ import com.fpsmaster.ai.data.db.AppDatabase
 import com.fpsmaster.ai.data.db.GameEntity
 import com.fpsmaster.ai.data.db.GameSessionEntity
 import com.fpsmaster.ai.data.db.OperationLogEntity
+import com.fpsmaster.ai.data.db.ProfileHistoryEntity
 import com.fpsmaster.ai.data.db.TelemetrySampleEntity
 import com.fpsmaster.ai.data.prefs.UserPreferences
 import com.fpsmaster.ai.domain.engine.OptimizationPlanner
 import com.fpsmaster.ai.domain.model.CustomOptimizationOptions
+import com.fpsmaster.ai.domain.model.MetricValue
 import com.fpsmaster.ai.domain.model.OperationApplyOutcome
 import com.fpsmaster.ai.domain.model.PerformanceProfileType
 import com.fpsmaster.ai.domain.model.RestoreOutcome
@@ -30,6 +32,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 
 data class ActiveSessionState(
@@ -45,8 +49,8 @@ data class ActiveSessionState(
 )
 
 /**
- * Coordinates gaming sessions, live telemetry ring buffer, automatic profile activation,
- * floating overlay launch, and reversible setting restoration when a game closes.
+ * Mutex-guarded session orchestrator preventing conflicting profile applications,
+ * tracking genuine min/avg/max FPS, recording profile history, and restoring settings on exit.
  */
 class GameSessionManager(
     context: Context,
@@ -59,6 +63,7 @@ class GameSessionManager(
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true }
+    private val profileMutex = Mutex()
 
     private val _activeSession = MutableStateFlow(ActiveSessionState())
     val activeSession: StateFlow<ActiveSessionState> = _activeSession.asStateFlow()
@@ -69,7 +74,6 @@ class GameSessionManager(
     private val _telemetryHistory = MutableStateFlow<List<TelemetrySnapshot>>(emptyList())
     val telemetryHistory: StateFlow<List<TelemetrySnapshot>> = _telemetryHistory.asStateFlow()
 
-    // In-memory running stats for the active session
     private val sessionFps = mutableListOf<Float>()
     private val sessionCpu = mutableListOf<Float>()
     private val sessionRamPct = mutableListOf<Float>()
@@ -78,58 +82,71 @@ class GameSessionManager(
 
     suspend fun sampleTelemetryNow(persistIfActive: Boolean = true): TelemetrySnapshot {
         val current = _activeSession.value
+        val appSettings = preferences.settingsFlow.first()
         val duration = if (current.isActive && current.startedElapsedMs > 0L) {
             (SystemClock.elapsedRealtime() - current.startedElapsedMs).coerceAtLeast(0L)
         } else 0L
 
-        val snap = telemetryCollector.collectSnapshot(
+        val rawSnap = telemetryCollector.collectSnapshot(
             activeGamePackage = current.packageName,
             sessionDurationMs = duration,
+            samplingIntervalMs = appSettings.telemetryIntervalMs,
             allowShizukuProbes = shizukuManager.isReady
         )
-        _latestTelemetry.value = snap
-        _telemetryHistory.update { list -> (list + snap).takeLast(MAX_HISTORY_POINTS) }
 
         if (current.isActive) {
-            snap.fps.valueOrNull()?.let { sessionFps += it }
-            snap.cpuUsagePercent.valueOrNull()?.let { sessionCpu += it }
-            snap.ramUsedPercent.valueOrNull()?.let { sessionRamPct += it }
-            snap.deviceTempC.valueOrNull()?.let { t ->
-                sessionMaxDeviceTemp = maxOf(sessionMaxDeviceTemp ?: t, t)
-            }
-            snap.batteryTempC.valueOrNull()?.let { t ->
-                sessionMaxBatteryTemp = maxOf(sessionMaxBatteryTemp ?: t, t)
-            }
-
-            if (persistIfActive && current.sessionId != null) {
-                database.telemetrySampleDao().insert(
-                    TelemetrySampleEntity(
-                        sessionId = current.sessionId,
-                        timestampMs = snap.timestampMs,
-                        cpuUsage = snap.cpuUsagePercent.valueOrNull(),
-                        cpuFreqMhz = snap.cpuFrequencyMhz.valueOrNull(),
-                        gpuUsage = snap.gpuUsagePercent.valueOrNull(),
-                        gpuFreqMhz = snap.gpuFrequencyMhz.valueOrNull(),
-                        ramUsedMb = snap.ramUsedMb.valueOrNull(),
-                        ramTotalMb = snap.ramTotalMb.valueOrNull(),
-                        deviceTempC = snap.deviceTempC.valueOrNull(),
-                        batteryTempC = snap.batteryTempC.valueOrNull(),
-                        batteryPercent = snap.batteryPercent.valueOrNull(),
-                        refreshRateHz = snap.refreshRateHz.valueOrNull(),
-                        fps = snap.fps.valueOrNull(),
-                        thermalStatusLevel = snap.thermalStatusLevel
-                    )
-                )
-            }
+            rawSnap.fps.valueOrNull()?.let { sessionFps += it }
+            rawSnap.cpuUsagePercent.valueOrNull()?.let { sessionCpu += it }
+            rawSnap.ramUsedPercent.valueOrNull()?.let { sessionRamPct += it }
+            rawSnap.deviceTempC.valueOrNull()?.let { t -> sessionMaxDeviceTemp = maxOf(sessionMaxDeviceTemp ?: t, t) }
+            rawSnap.batteryTempC.valueOrNull()?.let { t -> sessionMaxBatteryTemp = maxOf(sessionMaxBatteryTemp ?: t, t) }
         }
-        return snap
+
+        // Attach genuine session/window min/avg/max FPS when available
+        val historyFps = if (current.isActive && sessionFps.isNotEmpty()) {
+            sessionFps
+        } else {
+            (_telemetryHistory.value.mapNotNull { it.fps.valueOrNull() } + listOfNotNull(rawSnap.fps.valueOrNull()))
+        }
+        val enriched = if (historyFps.isNotEmpty()) {
+            rawSnap.copy(
+                fpsAvg = MetricValue.Available(historyFps.average().toFloat(), "Measured"),
+                fpsMin = MetricValue.Available(historyFps.minOrNull() ?: 0f, "Measured"),
+                fpsMax = MetricValue.Available(historyFps.maxOrNull() ?: 0f, "Measured")
+            )
+        } else rawSnap
+
+        _latestTelemetry.value = enriched
+        _telemetryHistory.update { list -> (list + enriched).takeLast(MAX_HISTORY_POINTS) }
+
+        if (current.isActive && persistIfActive && current.sessionId != null) {
+            database.telemetrySampleDao().insert(
+                TelemetrySampleEntity(
+                    sessionId = current.sessionId,
+                    timestampMs = enriched.timestampMs,
+                    cpuUsage = enriched.cpuUsagePercent.valueOrNull(),
+                    cpuFreqMhz = enriched.cpuFrequencyMhz.valueOrNull(),
+                    gpuUsage = enriched.gpuUsagePercent.valueOrNull(),
+                    gpuFreqMhz = enriched.gpuFrequencyMhz.valueOrNull(),
+                    ramUsedMb = enriched.ramUsedMb.valueOrNull(),
+                    ramTotalMb = enriched.ramTotalMb.valueOrNull(),
+                    deviceTempC = enriched.deviceTempC.valueOrNull(),
+                    batteryTempC = enriched.batteryTempC.valueOrNull(),
+                    batteryPercent = enriched.batteryPercent.valueOrNull(),
+                    refreshRateHz = enriched.refreshRateHz.valueOrNull(),
+                    fps = enriched.fps.valueOrNull(),
+                    thermalStatusLevel = enriched.thermalStatusLevel
+                )
+            )
+        }
+        return enriched
     }
 
-    suspend fun startSession(game: GameEntity, triggeredAutomatically: Boolean) {
+    suspend fun startSession(game: GameEntity, triggeredAutomatically: Boolean) = profileMutex.withLock {
         val current = _activeSession.value
-        if (current.isActive && current.packageName == game.packageName) return
+        if (current.isActive && current.packageName == game.packageName) return@withLock
         if (current.isActive) {
-            endActiveSession("Switched game")
+            endActiveSessionUnlocked("Switched game")
         }
 
         val profile = runCatching { PerformanceProfileType.valueOf(game.profileType) }
@@ -145,22 +162,20 @@ class GameSessionManager(
         sessionMaxDeviceTemp = null
         sessionMaxBatteryTemp = null
 
-        val startedMs = System.currentTimeMillis()
         val sessionId = database.gameSessionDao().insert(
             GameSessionEntity(
                 packageName = game.packageName,
                 gameName = game.displayName,
                 profileUsed = profile.displayName,
-                startedAtMs = startedMs,
+                startedAtMs = System.currentTimeMillis(),
                 active = true
             )
         )
 
-        val deviceInfo = telemetryCollector.readDeviceInfo()
         val plan = OptimizationPlanner.buildPlan(
             profile = profile,
             targetPackage = game.packageName,
-            deviceInfo = deviceInfo,
+            deviceInfo = telemetryCollector.readDeviceInfo(),
             shizukuReady = shizukuManager.isReady,
             hasWriteSettings = settingsController.canWriteSystemSettings(),
             hasDndAccess = settingsController.hasDndAccess(),
@@ -170,7 +185,17 @@ class GameSessionManager(
         val outcomes = settingsController.applyPlan(plan, sessionId)
         val appliedCount = outcomes.count { it.success }
         val modeWord = if (triggeredAutomatically) "Auto-activated" else "Started"
-        val statusMsg = "$modeWord ${game.displayName} (${profile.shortName}) · $appliedCount/${outcomes.size} supported actions applied"
+        val statusMsg = "$modeWord ${game.displayName} (${profile.shortName}) · $appliedCount/${outcomes.size} actions succeeded"
+
+        database.profileHistoryDao().insert(
+            ProfileHistoryEntity(
+                profileType = profile.displayName,
+                targetPackage = game.packageName,
+                appliedCount = appliedCount,
+                totalCount = outcomes.size,
+                summary = statusMsg
+            )
+        )
 
         _activeSession.value = ActiveSessionState(
             isActive = true,
@@ -188,7 +213,8 @@ class GameSessionManager(
                 category = "SESSION",
                 actionTitle = "Session Started: ${game.displayName}",
                 detail = statusMsg,
-                success = true
+                success = true,
+                permissionStatus = if (shizukuManager.isReady) "Shizuku Ready" else "Standard Mode"
             )
         )
 
@@ -201,7 +227,7 @@ class GameSessionManager(
         profile: PerformanceProfileType,
         targetPackage: String?,
         customOptions: CustomOptimizationOptions? = null
-    ): List<OperationApplyOutcome> {
+    ): List<OperationApplyOutcome> = profileMutex.withLock {
         val options = customOptions ?: loadCustomOptions(profile)
         val plan = OptimizationPlanner.buildPlan(
             profile = profile,
@@ -214,19 +240,34 @@ class GameSessionManager(
         )
         val sessionId = _activeSession.value.sessionId
         val outcomes = settingsController.applyPlan(plan, sessionId)
+        val okCount = outcomes.count { it.success }
         preferences.setSelectedProfile(profile)
+
+        database.profileHistoryDao().insert(
+            ProfileHistoryEntity(
+                profileType = profile.displayName,
+                targetPackage = targetPackage,
+                appliedCount = okCount,
+                totalCount = outcomes.size,
+                summary = "Manual apply: $okCount/${outcomes.size} succeeded"
+            )
+        )
 
         _activeSession.update {
             it.copy(
                 profileType = profile,
                 appliedOutcomes = outcomes,
-                statusMessage = "${profile.shortName} applied · ${outcomes.count { o -> o.success }}/${outcomes.size} succeeded"
+                statusMessage = "${profile.shortName} applied · $okCount/${outcomes.size} succeeded"
             )
         }
-        return outcomes
+        outcomes
     }
 
-    suspend fun endActiveSession(reason: String = "Game closed"): RestoreOutcome {
+    suspend fun endActiveSession(reason: String = "Game closed"): RestoreOutcome = profileMutex.withLock {
+        endActiveSessionUnlocked(reason)
+    }
+
+    private suspend fun endActiveSessionUnlocked(reason: String): RestoreOutcome {
         val current = _activeSession.value
         val restoreOutcome = settingsController.restorePendingForSession(current.sessionId)
 
@@ -269,7 +310,7 @@ class GameSessionManager(
         return restoreOutcome
     }
 
-    suspend fun restoreAllManually(): RestoreOutcome {
+    suspend fun restoreAllManually(): RestoreOutcome = profileMutex.withLock {
         val outcome = settingsController.restoreAllPending()
         _activeSession.update {
             it.copy(
@@ -277,7 +318,7 @@ class GameSessionManager(
                 statusMessage = "Restore complete: ${outcome.restoredCount}/${outcome.totalAttempted} reverted (${outcome.failedCount} failed)"
             )
         }
-        return outcome
+        outcome
     }
 
     suspend fun loadCustomOptions(profile: PerformanceProfileType): CustomOptimizationOptions {
@@ -294,11 +335,7 @@ class GameSessionManager(
         if (!Settings.canDrawOverlays(appContext)) return
         val intent = Intent(appContext, FloatingOverlayService::class.java)
         runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                appContext.startForegroundService(intent)
-            } else {
-                appContext.startService(intent)
-            }
+            appContext.startForegroundService(intent)
             scope.launch { preferences.setOverlayEnabled(true) }
         }
     }

@@ -8,22 +8,30 @@ import com.fpsmaster.ai.FpsMasterApp
 import com.fpsmaster.ai.data.db.AiMessageEntity
 import com.fpsmaster.ai.data.db.GameEntity
 import com.fpsmaster.ai.data.db.GfxConfigEntity
-import com.fpsmaster.ai.data.db.OperationLogEntity
+import com.fpsmaster.ai.data.db.ProfileConfigEntity
 import com.fpsmaster.ai.data.prefs.AppSettings
 import com.fpsmaster.ai.domain.engine.GfxRecommendationEngine
 import com.fpsmaster.ai.domain.model.AiAnalysisReport
+import com.fpsmaster.ai.domain.model.CpuHardwareInfo
 import com.fpsmaster.ai.domain.model.CustomOptimizationOptions
 import com.fpsmaster.ai.domain.model.DeviceInfo
 import com.fpsmaster.ai.domain.model.DiscoveredGame
 import com.fpsmaster.ai.domain.model.GfxPresetType
 import com.fpsmaster.ai.domain.model.GfxRecommendation
+import com.fpsmaster.ai.domain.model.GpuHardwareInfo
+import com.fpsmaster.ai.domain.model.NetworkMetrics
 import com.fpsmaster.ai.domain.model.OperationApplyOutcome
+import com.fpsmaster.ai.domain.model.OptimizationAction
 import com.fpsmaster.ai.domain.model.OverlayEdge
 import com.fpsmaster.ai.domain.model.PerformanceProfileType
 import com.fpsmaster.ai.domain.model.PermissionId
 import com.fpsmaster.ai.domain.model.PermissionItem
+import com.fpsmaster.ai.domain.model.PrimaryGamingStatusReport
 import com.fpsmaster.ai.domain.model.RestoreOutcome
+import com.fpsmaster.ai.domain.model.SettingNamespace
+import com.fpsmaster.ai.domain.model.ShizukuConnectionStatus
 import com.fpsmaster.ai.domain.model.TargetGameType
+import com.fpsmaster.ai.domain.model.TouchSpecs
 import com.fpsmaster.ai.service.GameMonitorService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -55,6 +63,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val recentSessions = container.database.gameSessionDao().observeRecent()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    val profileHistory = container.database.profileHistoryDao().observeRecent()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
     val gfxConfigs = container.database.gfxConfigDao().observeAll()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
@@ -71,6 +82,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val deviceInfo: DeviceInfo = container.telemetryCollector.readDeviceInfo()
+
+    private val _cpuInfo = MutableStateFlow<CpuHardwareInfo?>(null)
+    val cpuInfo: StateFlow<CpuHardwareInfo?> = _cpuInfo.asStateFlow()
+
+    private val _gpuInfo = MutableStateFlow<GpuHardwareInfo?>(null)
+    val gpuInfo: StateFlow<GpuHardwareInfo?> = _gpuInfo.asStateFlow()
+
+    private val _touchSpecs = MutableStateFlow<TouchSpecs?>(null)
+    val touchSpecs: StateFlow<TouchSpecs?> = _touchSpecs.asStateFlow()
+
+    private val _networkMetrics = MutableStateFlow(container.networkMonitor.readCurrentNetwork())
+    val networkMetrics: StateFlow<NetworkMetrics> = _networkMetrics.asStateFlow()
+
+    private val _networkTesting = MutableStateFlow(false)
+    val networkTesting: StateFlow<Boolean> = _networkTesting.asStateFlow()
 
     private val _permissions = MutableStateFlow(container.permissionManager.getAllPermissions())
     val permissions: StateFlow<List<PermissionItem>> = _permissions.asStateFlow()
@@ -103,10 +129,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             refreshPermissions()
             refreshInstalledGames()
+            refreshHardwareInfo()
+            _touchSpecs.value = container.hardwareInfoCollector.readTouchSpecs()
             _apiKeyPreview.value = container.apiKeyStore.getMaskedPreview()
             _customOptions.value = container.sessionManager.loadCustomOptions(PerformanceProfileType.CUSTOM)
         }
-        // Lightweight live telemetry loop while the UI ViewModel is active
         viewModelScope.launch(Dispatchers.IO) {
             while (isActive) {
                 container.sessionManager.sampleTelemetryNow(persistIfActive = false)
@@ -115,22 +142,70 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun clearBanner() {
-        _statusBanner.value = null
-    }
+    fun clearBanner() { _statusBanner.value = null }
 
     fun refreshPermissions() {
         container.shizukuManager.refreshStatus(autoBindIfAuthorized = false)
         _permissions.value = container.permissionManager.getAllPermissions()
     }
 
-    fun permissionIntent(id: PermissionId): Intent? =
-        container.permissionManager.buildSettingsIntent(id)
+    fun refreshHardwareInfo() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _cpuInfo.value = container.hardwareInfoCollector.readCpuInfo()
+            _gpuInfo.value = container.hardwareInfoCollector.readGpuInfo()
+            _touchSpecs.value = container.hardwareInfoCollector.readTouchSpecs()
+        }
+    }
+
+    fun refreshNetworkStatus() {
+        _networkMetrics.value = container.networkMonitor.readCurrentNetwork()
+    }
+
+    fun runNetworkPingTest(host: String = "1.1.1.1") {
+        if (_networkTesting.value) return
+        viewModelScope.launch {
+            _networkTesting.value = true
+            _networkMetrics.value = container.networkMonitor.measureTcpLatency(host = host, probes = 5)
+            _networkTesting.value = false
+        }
+    }
+
+    fun evaluatePrimaryGamingStatus(): PrimaryGamingStatusReport =
+        container.primaryGamingManager.evaluateStatus(
+            userConfiguredPrimary = settings.value.primaryGamingConfigured,
+            autoGamingModeEnabled = settings.value.autoGamingModeEnabled,
+            hasOverlayPermission = android.provider.Settings.canDrawOverlays(getApplication()),
+            addedGamesCount = myGames.value.size,
+            activeGameSessionRunning = activeSession.value.isActive,
+            shizukuReady = shizukuState.value.status == ShizukuConnectionStatus.CONNECTED_READY
+        )
+
+    fun setPrimaryGamingConfigured(configured: Boolean) {
+        viewModelScope.launch {
+            container.preferences.setPrimaryGamingConfigured(configured)
+            _statusBanner.value = if (configured) {
+                "Primary Gaming Hub preference saved (note: OEM Game Assistant remains system-managed)."
+            } else {
+                "Primary Gaming Hub preference disabled."
+            }
+        }
+    }
+
+    fun openDefaultAppsSettings(): Intent =
+        container.primaryGamingManager.getDefaultAppsSettingsIntent()
+
+    fun setAvoidDuplicateOverlay(avoid: Boolean) {
+        viewModelScope.launch { container.preferences.setAvoidDuplicateOverlay(avoid) }
+    }
+
+    fun setRespectOemProfile(respect: Boolean) {
+        viewModelScope.launch { container.preferences.setRespectOemProfile(respect) }
+    }
+
+    fun permissionIntent(id: PermissionId): Intent? = container.permissionManager.buildSettingsIntent(id)
 
     fun completeOnboarding() {
-        viewModelScope.launch {
-            container.preferences.setOnboardingCompleted(true)
-        }
+        viewModelScope.launch { container.preferences.setOnboardingCompleted(true) }
     }
 
     fun refreshInstalledGames() {
@@ -168,9 +243,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateGame(game: GameEntity) {
-        viewModelScope.launch(Dispatchers.IO) {
-            container.database.gameDao().upsert(game)
-        }
+        viewModelScope.launch(Dispatchers.IO) { container.database.gameDao().upsert(game) }
     }
 
     fun launchGame(game: GameEntity) {
@@ -212,12 +285,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _customOptions.value = options
         viewModelScope.launch(Dispatchers.IO) {
             container.database.profileConfigDao().upsert(
-                com.fpsmaster.ai.data.db.ProfileConfigEntity(
+                ProfileConfigEntity(
                     profileType = PerformanceProfileType.CUSTOM.name,
                     optionsJson = json.encodeToString(options)
                 )
             )
         }
+    }
+
+    fun resetProfileDefaults() {
+        val def = CustomOptimizationOptions()
+        saveCustomOptions(def)
+        _statusBanner.value = "Custom profile restored to safe defaults."
     }
 
     fun applyProfile(profile: PerformanceProfileType, targetPkg: String? = null) {
@@ -226,10 +305,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val outcomes = container.sessionManager.applyManualProfile(
                 profile = profile,
                 targetPackage = pkg,
-                customOptions = if (profile == PerformanceProfileType.CUSTOM) _customOptions.value else null
+                customOptions = if (profile == PerformanceProfileType.CUSTOM || profile == PerformanceProfileType.HIGH_PERFORMANCE) _customOptions.value else null
             )
             _lastApplyOutcomes.value = outcomes
-            _statusBanner.value = "Applied ${profile.shortName}: ${outcomes.count { it.success }}/${outcomes.size} supported actions succeeded."
+            _statusBanner.value = "Applied ${profile.displayName}: ${outcomes.count { it.success }}/${outcomes.size} succeeded."
+        }
+    }
+
+    fun applyQuickRefreshRate(hz: Float) {
+        viewModelScope.launch {
+            val outcome = container.settingsController.applyQuickRefreshRate(hz, activeSession.value.sessionId)
+            _statusBanner.value = "${outcome.action.label}: ${outcome.message}"
+        }
+    }
+
+    fun applyQuickBrightness(percent: Int) {
+        viewModelScope.launch {
+            val outcome = container.settingsController.applyQuickBrightnessPercent(percent, activeSession.value.sessionId)
+            _statusBanner.value = "${outcome.action.label}: ${outcome.message}"
+        }
+    }
+
+    fun applyPerAppDownscale(pkg: String, ratio: Float) {
+        viewModelScope.launch {
+            val ratioStr = "%.2f".format(ratio).trimEnd('0').trimEnd('.')
+            val action = OptimizationAction(
+                key = "game_downscale",
+                label = "Render Scale ${(ratio * 100).toInt()}% ($pkg)",
+                explanation = "Per-app Android Game Mode downscale (does not affect phone UI).",
+                namespace = SettingNamespace.SHIZUKU_GAME_MODE,
+                desiredValue = "downscale:$ratioStr",
+                isSupported = shizukuState.value.status == ShizukuConnectionStatus.CONNECTED_READY,
+                requiresPermissionLabel = "Shizuku",
+                targetPackage = pkg,
+                statusNote = if (shizukuState.value.status == ShizukuConnectionStatus.CONNECTED_READY) "Ready" else "Requires Shizuku"
+            )
+            val outcome = container.settingsController.applyAction(action, activeSession.value.sessionId)
+            _statusBanner.value = outcome.message
+        }
+    }
+
+    fun resetGameMode(pkg: String) {
+        viewModelScope.launch {
+            val (ok, msg) = container.settingsController.resetGameModeForPackage(pkg)
+            _statusBanner.value = if (ok) "Reset complete: $msg" else "Reset failed: $msg"
         }
     }
 
@@ -239,6 +358,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _lastRestoreOutcome.value = outcome
             _statusBanner.value = "Restored ${outcome.restoredCount}/${outcome.totalAttempted} settings (${outcome.failedCount} failed)."
         }
+    }
+
+    fun clearOperationLogs() {
+        viewModelScope.launch(Dispatchers.IO) { container.database.operationLogDao().clearAll() }
     }
 
     fun saveGfxConfig(rec: GfxRecommendation) {
@@ -257,7 +380,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     notes = "Recommendation saved. Apply manually inside ${rec.gameType.displayName}."
                 )
             )
-            _statusBanner.value = "Saved ${rec.preset.displayName} checklist for ${rec.gameType.displayName}. Apply manually inside the game."
+            _statusBanner.value = "Saved ${rec.preset.displayName} checklist for ${rec.gameType.displayName}."
         }
     }
 
@@ -290,13 +413,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshPermissions()
     }
 
-    fun requestShizukuPermission() {
-        container.shizukuManager.requestPermission()
-    }
-
-    fun reconnectShizuku() {
-        container.shizukuManager.reconnectSafely()
-    }
+    fun requestShizukuPermission() { container.shizukuManager.requestPermission() }
+    fun reconnectShizuku() { container.shizukuManager.reconnectSafely() }
 
     fun runShizukuTestIdentity() {
         viewModelScope.launch {
@@ -307,16 +425,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun runShizukuThermalCheck() {
         viewModelScope.launch {
-            val res = container.shizukuManager.executeAllowedCommand(
-                "Query Thermal Service",
-                arrayOf("dumpsys", "thermalservice"),
-                timeoutMs = 3000L
-            )
-            _statusBanner.value = if (res.isSuccess) {
-                "Thermalservice responded (${res.stdout.length} bytes)."
-            } else {
-                "Thermal check failed: ${res.stderr.ifBlank { res.rejectionReason }}"
-            }
+            val res = container.shizukuManager.executeAllowedCommand("Query Thermal Service", arrayOf("dumpsys", "thermalservice"), 3000L)
+            _statusBanner.value = if (res.isSuccess) "Thermalservice responded (${res.stdout.length} bytes)." else "Thermal check failed: ${res.stderr.ifBlank { res.rejectionReason }}"
         }
     }
 
@@ -330,67 +440,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         else container.sessionManager.stopOverlaySafely()
     }
 
-    fun setOverlayEdge(edge: OverlayEdge) {
-        viewModelScope.launch { container.preferences.setOverlayEdge(edge) }
-    }
-
-    fun setOverlayAlpha(alpha: Float) {
-        viewModelScope.launch { container.preferences.setOverlayAlpha(alpha) }
-    }
-
-    fun setOverlayAutoShow(autoShow: Boolean) {
-        viewModelScope.launch { container.preferences.setOverlayAutoShow(autoShow) }
-    }
-
-    fun setAutoDnd(enabled: Boolean) {
-        viewModelScope.launch { container.preferences.setAutoDnd(enabled) }
-    }
-
-    fun setHinglish(enabled: Boolean) {
-        viewModelScope.launch { container.preferences.setHinglishResponses(enabled) }
-    }
+    fun setOverlayEdge(edge: OverlayEdge) { viewModelScope.launch { container.preferences.setOverlayEdge(edge) } }
+    fun setOverlayAlpha(alpha: Float) { viewModelScope.launch { container.preferences.setOverlayAlpha(alpha) } }
+    fun setOverlayAutoShow(autoShow: Boolean) { viewModelScope.launch { container.preferences.setOverlayAutoShow(autoShow) } }
+    fun setAutoDnd(enabled: Boolean) { viewModelScope.launch { container.preferences.setAutoDnd(enabled) } }
+    fun setHinglish(enabled: Boolean) { viewModelScope.launch { container.preferences.setHinglishResponses(enabled) } }
 
     // AI Assistant
     fun runLocalAiAnalysis() {
-        val report = container.aiAssistantService.runLocalAnalysis(
+        _aiReport.value = container.aiAssistantService.runLocalAnalysis(
             telemetryHistory.value,
             settings.value.hinglishResponses
         )
-        _aiReport.value = report
     }
 
     fun sendAiMessage(prompt: String) {
         if (prompt.isBlank() || _aiBusy.value) return
         viewModelScope.launch {
             _aiBusy.value = true
-            container.database.aiMessageDao().insert(
-                AiMessageEntity(role = "user", content = prompt.trim(), mode = "user")
-            )
+            container.database.aiMessageDao().insert(AiMessageEntity(role = "user", content = prompt.trim(), mode = "user"))
             val (reply, mode) = container.aiAssistantService.askAssistant(
                 userPrompt = prompt.trim(),
                 samples = telemetryHistory.value,
                 recentSessions = recentSessions.value,
                 appSettings = settings.value
             )
-            container.database.aiMessageDao().insert(
-                AiMessageEntity(role = "assistant", content = reply, mode = mode)
-            )
+            container.database.aiMessageDao().insert(AiMessageEntity(role = "assistant", content = reply, mode = mode))
             _aiBusy.value = false
         }
     }
 
-    fun clearAiChat() {
-        viewModelScope.launch(Dispatchers.IO) { container.database.aiMessageDao().clearAll() }
-    }
+    fun clearAiChat() { viewModelScope.launch(Dispatchers.IO) { container.database.aiMessageDao().clearAll() } }
 
     fun saveAiSettings(provider: String, endpointUrl: String, modelName: String, newApiKey: String) {
         viewModelScope.launch {
             container.preferences.setAiConfig(provider, endpointUrl, modelName)
-            if (newApiKey.isNotBlank()) {
-                container.apiKeyStore.saveApiKey(newApiKey)
-            }
+            if (newApiKey.isNotBlank()) container.apiKeyStore.saveApiKey(newApiKey)
             _apiKeyPreview.value = container.apiKeyStore.getMaskedPreview()
-            _statusBanner.value = "AI configuration saved securely via Android Keystore."
+            _statusBanner.value = "AI API key encrypted and saved in Android Keystore."
         }
     }
 
@@ -402,14 +489,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // SAF JSON export/import helpers
     suspend fun exportProfilesJson(): String {
         val games = container.database.gameDao().getAll().map {
             "${it.packageName}|${it.displayName}|${it.profileType}|${it.autoActivate}"
         }
         val payload = mapOf(
             "app" to "FPS MASTER AI",
-            "version" to "1.0.0",
+            "version" to "2.0.0",
             "selectedProfile" to settings.value.selectedProfile.name,
             "overlayEdge" to settings.value.overlayEdge.name,
             "games" to games.joinToString("\n")
@@ -422,19 +508,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             runCatching {
                 val map = json.decodeFromString<Map<String, String>>(rawJson)
                 map["selectedProfile"]?.let { name ->
-                    runCatching { PerformanceProfileType.valueOf(name) }.getOrNull()?.let {
-                        container.preferences.setSelectedProfile(it)
-                    }
+                    runCatching { PerformanceProfileType.valueOf(name) }.getOrNull()?.let { container.preferences.setSelectedProfile(it) }
                 }
                 map["overlayEdge"]?.let { edge ->
-                    runCatching { OverlayEdge.valueOf(edge) }.getOrNull()?.let {
-                        container.preferences.setOverlayEdge(it)
-                    }
+                    runCatching { OverlayEdge.valueOf(edge) }.getOrNull()?.let { container.preferences.setOverlayEdge(it) }
                 }
                 _statusBanner.value = "Imported profile preferences safely (no API keys included)."
-            }.onFailure {
-                _statusBanner.value = "Invalid backup JSON: ${it.message}"
-            }
+            }.onFailure { _statusBanner.value = "Invalid backup JSON: ${it.message}" }
         }
     }
 }

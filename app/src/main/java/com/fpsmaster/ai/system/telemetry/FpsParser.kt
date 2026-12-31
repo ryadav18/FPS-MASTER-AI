@@ -153,18 +153,45 @@ object FpsParser {
     /**
      * Extracts skin/CPU/GPU temperature from `dumpsys thermalservice` output when available.
      */
-    fun parseThermalServiceMaxTempC(output: String): Float? {
-        if (output.isBlank()) return null
-        val regex = Regex("""mValue=([0-9]+(?:\.[0-9]+)?),\s*mType=([0-9]+),\s*mName=([^,\s}]+)""")
-        val temps = mutableListOf<Float>()
+    fun parseThermalServiceMaxTempC(output: String): Float? =
+        parseThermalZones(output)
+            .filter { it.typeLabel in setOf("CPU", "GPU", "Skin") }
+            .maxOfOrNull { it.valueC }
+
+    /**
+     * Extracts all valid individual thermal zone readings from `dumpsys thermalservice`.
+     */
+    fun parseThermalZones(output: String): List<com.fpsmaster.ai.domain.model.ThermalZoneReading> {
+        if (output.isBlank()) return emptyList()
+        val regex = Regex("""mValue=([0-9]+(?:\.[0-9]+)?),\s*mType=([0-9]+),\s*mName=([^,\s}]+)(?:,\s*mStatus=([0-9]+))?""")
+        val zones = mutableListOf<com.fpsmaster.ai.domain.model.ThermalZoneReading>()
+        val seen = mutableSetOf<String>()
         for (match in regex.findAll(output)) {
             val value = match.groupValues[1].toFloatOrNull() ?: continue
             val type = match.groupValues[2].toIntOrNull() ?: continue
-            // Types 0=CPU, 1=GPU, 3=SKIN; ignore bogus sensors
-            if (type in setOf(0, 1, 3) && value in 15f..115f) {
-                temps += value
+            val name = match.groupValues[3]
+            val status = match.groupValues.getOrNull(4)?.toIntOrNull() ?: 0
+            if (value !in 10f..115f) continue
+            val typeLabel = when (type) {
+                0 -> "CPU"
+                1 -> "GPU"
+                2 -> "Battery"
+                3 -> "Skin"
+                4 -> "USB"
+                5 -> "Power"
+                6 -> "BCL"
+                9 -> "NPU"
+                else -> "Sensor"
+            }
+            if (seen.add("$name:$type")) {
+                zones += com.fpsmaster.ai.domain.model.ThermalZoneReading(
+                    name = name,
+                    typeLabel = typeLabel,
+                    valueC = value,
+                    statusCode = status
+                )
             }
         }
-        return temps.maxOrNull()
+        return zones.sortedByDescending { it.valueC }
     }
 }

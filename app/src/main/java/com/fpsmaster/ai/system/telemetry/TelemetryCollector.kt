@@ -12,6 +12,7 @@ import android.view.Display
 import com.fpsmaster.ai.domain.model.DeviceInfo
 import com.fpsmaster.ai.domain.model.MetricValue
 import com.fpsmaster.ai.domain.model.TelemetrySnapshot
+import com.fpsmaster.ai.domain.model.ThermalZoneReading
 import com.fpsmaster.ai.system.shizuku.ShizukuManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -19,8 +20,7 @@ import java.io.File
 
 /**
  * Collects ONLY genuine, validated hardware & OS telemetry.
- * Any metric blocked by SELinux, missing sysfs nodes, or missing Shizuku authorization
- * explicitly returns [MetricValue.Unavailable] ("Not Available").
+ * Never fabricates FPS, CPU, GPU, or temperature numbers.
  */
 class TelemetryCollector(
     context: Context,
@@ -32,7 +32,7 @@ class TelemetryCollector(
     private val displayManager = appContext.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
 
     private var prevCpuStat: FpsParser.CpuStatCounters? = null
-    private var cachedSurfaceLayer: Pair<String, String>? = null // pkg -> layerName
+    private var cachedSurfaceLayer: Pair<String, String>? = null
 
     fun readDeviceInfo(): DeviceInfo {
         val memInfo = ActivityManager.MemoryInfo()
@@ -50,20 +50,19 @@ class TelemetryCollector(
             manufacturer.contains("oneplus", true) ||
             Build.DISPLAY.contains("RMX", true)
 
-        val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            listOfNotNull(
-                Build.SOC_MANUFACTURER.takeIf { it.isNotBlank() && it != "unknown" },
-                Build.SOC_MODEL.takeIf { it.isNotBlank() && it != "unknown" }
-            ).joinToString(" ").ifBlank { Build.HARDWARE.orEmpty() }
-        } else {
-            Build.HARDWARE.orEmpty()
-        }
+        val soc = listOfNotNull(
+            Build.SOC_MANUFACTURER.takeIf { it.isNotBlank() && it != "unknown" },
+            Build.SOC_MODEL.takeIf { it.isNotBlank() && it != "unknown" }
+        ).joinToString(" ").ifBlank { Build.HARDWARE.orEmpty() }
 
         val marketHint = when {
-            model.contains("P4", true) && isRealmeOrOplus -> "Realme P4 Series (verified target)"
+            model.contains("P4", true) && isRealmeOrOplus -> "Realme P4 Series (target)"
             isRealmeOrOplus -> "Realme / Oplus / ColorOS Device"
             else -> "$manufacturer $model".trim()
         }
+
+        val hdrCapable = display?.isHdr ?: false
+        val wideColor = display?.isWideColorGamut ?: false
 
         return DeviceInfo(
             manufacturer = manufacturer,
@@ -80,13 +79,16 @@ class TelemetryCollector(
             supportedRefreshRatesHz = if (rates.isNotEmpty()) rates else listOf(display?.refreshRate ?: 60f),
             screenResolution = if (maxMode != null) "${maxMode.physicalWidth} × ${maxMode.physicalHeight}" else "Unknown",
             totalRamMb = memInfo.totalMem / (1024L * 1024L),
-            availableProcessors = Runtime.getRuntime().availableProcessors()
+            availableProcessors = Runtime.getRuntime().availableProcessors(),
+            isHdrCapable = hdrCapable,
+            isWideColorGamut = wideColor
         )
     }
 
     suspend fun collectSnapshot(
         activeGamePackage: String? = null,
         sessionDurationMs: Long = 0L,
+        samplingIntervalMs: Int = 1500,
         allowShizukuProbes: Boolean = true
     ): TelemetrySnapshot = withContext(Dispatchers.IO) {
         val shizukuReady = allowShizukuProbes && shizukuManager.isReady
@@ -99,7 +101,7 @@ class TelemetryCollector(
         val usedMb = (totalMb - availMb).coerceAtLeast(0L)
         val usedPct = if (totalMb > 0) (usedMb.toFloat() / totalMb.toFloat()) * 100f else 0f
 
-        // 2. Battery (always genuine via sticky ACTION_BATTERY_CHANGED)
+        // 2. Battery
         val batteryIntent = appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
@@ -133,22 +135,32 @@ class TelemetryCollector(
             MetricValue.Unavailable("Not Available")
         }
 
-        // 4. Thermal status & headroom (API 29+ / 30+)
-        val thermalLevel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            powerManager.currentThermalStatus
-        } else -1
+        // 4. Thermal status & headroom
+        val thermalLevel = powerManager.currentThermalStatus
         val thermalLabel = thermalLevelToLabel(thermalLevel)
-        val thermalHeadroom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching {
-                val h = powerManager.getThermalHeadroom(10)
-                if (h.isNaN() || h <= 0f) MetricValue.Unavailable("Not Available on this HAL")
-                else MetricValue.Available(h, "PowerManager")
-            }.getOrElse { MetricValue.Unavailable("Not Available") }
-        } else {
-            MetricValue.Unavailable("Requires Android 11+")
+        var thermalHeadroom: MetricValue<Float> = runCatching {
+            val h = powerManager.getThermalHeadroom(10)
+            if (h.isNaN() || h <= 0f) MetricValue.Unavailable("Not Available on this HAL")
+            else MetricValue.Available(h, "PowerManager")
+        }.getOrElse { MetricValue.Unavailable("Not Available") }
+
+        if (!thermalHeadroom.isAvailable && shizukuReady && Build.VERSION.SDK_INT >= 35) {
+            val hrRes = shizukuManager.executeAllowedCommand(
+                actionTitle = "Read Thermal Headroom",
+                args = arrayOf("cmd", "thermalservice", "headroom", "10"),
+                timeoutMs = 1500L,
+                recordLog = false
+            )
+            if (hrRes.isSuccess) {
+                Regex("([0-9]+(?:\\.[0-9]+)?)").find(hrRes.stdout)?.groupValues?.get(1)?.toFloatOrNull()?.let { v ->
+                    if (v > 0f && v < 10f) {
+                        thermalHeadroom = MetricValue.Available(v, "thermalservice")
+                    }
+                }
+            }
         }
 
-        // 5. CPU frequency (try direct sysfs read first, then Shizuku)
+        // 5. CPU frequencies
         val coreFreqs = readCpuCoreFrequencies(shizukuReady)
         val cpuFreqMetric = if (coreFreqs.isNotEmpty()) {
             MetricValue.Available(coreFreqs.maxOrNull() ?: 0, "cpufreq sysfs")
@@ -156,16 +168,16 @@ class TelemetryCollector(
             MetricValue.Unavailable("Not Available (kernel restricted)")
         }
 
-        // 6. CPU usage (direct /proc/stat usually blocked on Android 8+, optional Shizuku fallback)
+        // 6. CPU usage
         val cpuUsageMetric = readCpuUsage(shizukuReady)
 
-        // 7. GPU usage & frequency (try known read-only sysfs nodes, otherwise honest Not Available)
+        // 7. GPU usage & frequency
         val (gpuUsage, gpuFreq) = readGpuMetrics(shizukuReady)
 
-        // 8. Device / skin temperature (try Shizuku dumpsys thermalservice or sysfs, never fabricate)
-        val deviceTemp = readDeviceTemperature(shizukuReady)
+        // 8. Device temp + individual thermal zones
+        val (deviceTemp, thermalZones) = readDeviceTemperatureAndZones(shizukuReady)
 
-        // 9. FPS telemetry (ONLY via Shizuku gfxinfo/SurfaceFlinger on active game package — never fake!)
+        // 9. FPS telemetry (NEVER simulated)
         val (fpsMetric, frameTimeMetric, p99Metric, jankMetric) =
             readFpsMetrics(activeGamePackage, shizukuReady)
 
@@ -184,6 +196,7 @@ class TelemetryCollector(
             thermalStatusLabel = thermalLabel,
             thermalStatusLevel = thermalLevel,
             thermalHeadroom = thermalHeadroom,
+            thermalZones = thermalZones,
             batteryTempC = battTemp,
             batteryPercent = battPct,
             batteryCharging = charging,
@@ -196,6 +209,7 @@ class TelemetryCollector(
             frameTimeMs = frameTimeMetric,
             frameP99Ms = p99Metric,
             jankPercent = jankMetric,
+            samplingIntervalMs = samplingIntervalMs,
             activeGamePackage = activeGamePackage,
             sessionDurationMs = sessionDurationMs
         )
@@ -217,7 +231,6 @@ class TelemetryCollector(
         }
         if (freqs.isNotEmpty()) return freqs
 
-        // Only probe core 0 via Shizuku to stay super lightweight
         if (shizukuReady) {
             val res = shizukuManager.executeAllowedCommand(
                 actionTitle = "Read CPU0 Frequency",
@@ -276,7 +289,9 @@ class TelemetryCollector(
             "/sys/class/devfreq/gpufreq/cur_freq"
         )
 
-        var usage: MetricValue<Float> = MetricValue.Unavailable("Not Available")
+        var usage: MetricValue<Float> = MetricValue.Unavailable(
+            if (shizukuReady) "Not Available (kernel restricted)" else "Not Available (requires Shizuku / SoC support)"
+        )
         for (node in usageNodes) {
             val raw = readNodeDirectOrShizuku(node, shizukuReady) ?: continue
             val value = Regex("([0-9]+(?:\\.[0-9]+)?)").find(raw)?.groupValues?.get(1)?.toFloatOrNull()
@@ -304,7 +319,9 @@ class TelemetryCollector(
         return usage to freq
     }
 
-    private suspend fun readDeviceTemperature(shizukuReady: Boolean): MetricValue<Float> {
+    private suspend fun readDeviceTemperatureAndZones(
+        shizukuReady: Boolean
+    ): Pair<MetricValue<Float>, List<ThermalZoneReading>> {
         if (shizukuReady) {
             val res = shizukuManager.executeAllowedCommand(
                 actionTitle = "Read Thermal Service",
@@ -313,8 +330,13 @@ class TelemetryCollector(
                 recordLog = false
             )
             if (res.isSuccess) {
-                FpsParser.parseThermalServiceMaxTempC(res.stdout)?.let { temp ->
-                    return MetricValue.Available(temp, "thermalservice")
+                val zones = FpsParser.parseThermalZones(res.stdout)
+                val maxCore = zones.filter { it.typeLabel in setOf("CPU", "GPU", "Skin") }.maxOfOrNull { it.valueC }
+                if (maxCore != null) {
+                    return MetricValue.Available(maxCore, "thermalservice") to zones
+                }
+                if (zones.isNotEmpty()) {
+                    return MetricValue.Available(zones.maxOf { it.valueC }, "thermalservice") to zones
                 }
             }
         }
@@ -324,10 +346,12 @@ class TelemetryCollector(
                 .getOrNull()?.toFloatOrNull() ?: continue
             val tempC = if (raw > 200f) raw / 1000f else raw
             if (tempC in 15f..115f) {
-                return MetricValue.Available(tempC, "thermal_zone")
+                return MetricValue.Available(tempC, "thermal_zone") to listOf(
+                    ThermalZoneReading(path.substringAfterLast('/'), "Zone", tempC)
+                )
             }
         }
-        return MetricValue.Unavailable("Not Available (SoC sensor restricted)")
+        return MetricValue.Unavailable("Not Available (SoC sensor restricted)") to emptyList()
     }
 
     private suspend fun readNodeDirectOrShizuku(path: String, shizukuReady: Boolean): String? {
@@ -354,7 +378,6 @@ class TelemetryCollector(
             return FpsReadout.unavailable("Not Available (requires Shizuku)")
         }
 
-        // Primary: dumpsys gfxinfo <pkg> framestats
         val gfxRes = shizukuManager.executeAllowedCommand(
             actionTitle = "Sample Frame Stats ($activeGamePackage)",
             args = arrayOf("dumpsys", "gfxinfo", activeGamePackage, "framestats"),
@@ -372,7 +395,6 @@ class TelemetryCollector(
             }
         }
 
-        // Fallback: SurfaceFlinger --latency for matching game SurfaceView layer
         val layerName = findGameSurfaceLayer(activeGamePackage)
         if (layerName != null) {
             val sfRes = shizukuManager.executeAllowedCommand(
@@ -393,7 +415,7 @@ class TelemetryCollector(
             }
         }
 
-        return FpsReadout.unavailable("Not Available (game layer did not expose frame timings)")
+        return FpsReadout.unavailable("Not Available (layer blocked or no active frames)")
     }
 
     private suspend fun findGameSurfaceLayer(pkg: String): String? {

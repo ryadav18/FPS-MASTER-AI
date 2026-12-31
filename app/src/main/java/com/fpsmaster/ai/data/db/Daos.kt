@@ -38,6 +38,15 @@ interface ProfileConfigDao {
 }
 
 @Dao
+interface ProfileHistoryDao {
+    @Query("SELECT * FROM profile_history ORDER BY appliedAtMs DESC LIMIT 40")
+    fun observeRecent(): Flow<List<ProfileHistoryEntity>>
+
+    @Insert
+    suspend fun insert(entry: ProfileHistoryEntity)
+}
+
+@Dao
 interface GfxConfigDao {
     @Query("SELECT * FROM gfx_configs")
     fun observeAll(): Flow<List<GfxConfigEntity>>
@@ -111,11 +120,14 @@ interface SettingSnapshotDao {
 
 @Dao
 interface OperationLogDao {
-    @Query("SELECT * FROM operation_logs ORDER BY timestampMs DESC LIMIT 150")
+    @Query("SELECT * FROM operation_logs ORDER BY timestampMs DESC LIMIT 200")
     fun observeRecent(): Flow<List<OperationLogEntity>>
 
     @Insert
     suspend fun insert(entry: OperationLogEntity)
+
+    @Query("DELETE FROM operation_logs")
+    suspend fun clearAll()
 
     @Query("DELETE FROM operation_logs WHERE id NOT IN (SELECT id FROM operation_logs ORDER BY timestampMs DESC LIMIT 500)")
     suspend fun trimOldLogs()

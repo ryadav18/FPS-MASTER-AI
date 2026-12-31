@@ -13,6 +13,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
@@ -20,8 +21,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.fpsmaster.ai.domain.model.MetricValue
 import com.fpsmaster.ai.ui.MainViewModel
+import com.fpsmaster.ai.ui.components.CircularSpeedometerGauge
+import com.fpsmaster.ai.ui.components.GaugeColors
 import com.fpsmaster.ai.ui.components.GlassCard
 import com.fpsmaster.ai.ui.components.HonestNoticeBanner
 import com.fpsmaster.ai.ui.components.LiveSparklineChart
@@ -37,21 +39,26 @@ fun PerformanceCenterScreen(
     val latest by vm.latestTelemetry.collectAsState()
     val history by vm.telemetryHistory.collectAsState()
     val session by vm.activeSession.collectAsState()
+    val gpuInfo by vm.gpuInfo.collectAsState()
+
+    LaunchedEffect(Unit) { vm.refreshHardwareInfo() }
+
+    val cpuVal = latest.cpuUsagePercent.valueOrNull()
+    val gpuVal = latest.gpuUsagePercent.valueOrNull()
+    val fpsVal = latest.fps.valueOrNull()
+    val maxHz = latest.supportedRefreshRatesHz.maxOrNull() ?: 60f
 
     val fpsPoints = history.mapNotNull { it.fps.valueOrNull() }
     val ramPoints = history.mapNotNull { it.ramUsedPercent.valueOrNull() }
     val battTempPoints = history.mapNotNull { it.batteryTempC.valueOrNull() }
-    val cpuPoints = history.mapNotNull { it.cpuUsagePercent.valueOrNull() }
 
     val sessionSecs = latest.sessionDurationMs / 1000L
-    val sessionLabel = if (session.isActive) {
-        "%02d:%02d:%02d".format(sessionSecs / 3600, (sessionSecs % 3600) / 60, sessionSecs % 60)
-    } else "Not Active"
+    val sessionLabel = if (session.isActive) "%02d:%02d:%02d".format(sessionSecs / 3600, (sessionSecs % 3600) / 60, sessionSecs % 60) else "Not Active"
 
     Column(modifier = Modifier.fillMaxSize()) {
         TopHudHeader(
-            title = "Performance Center",
-            subtitle = "Real hardware telemetry · Zero fabricated values",
+            title = "Performance Monitor",
+            subtitle = "Real telemetry · Sampling every ${latest.samplingIntervalMs}ms",
             onBack = onBack,
             trailing = {
                 StatusPill(
@@ -71,155 +78,102 @@ fun PerformanceCenterScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             HonestNoticeBanner(
-                text = "Any sensor restricted by SELinux, missing sysfs nodes, or missing Shizuku authorization is shown honestly as 'Not Available'.",
+                text = "Display refresh rate (${latest.refreshRateHz.formatOrNA { "${it.toInt()}Hz" }}) is NOT in-game FPS. Unavailable metrics show N/A honestly — zero simulated numbers.",
                 accent = FpsColors.Cyan
             )
 
-            // FPS Graph Card
-            GlassCard(accent = FpsColors.Cyan) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("FPS Telemetry", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        text = latest.fps.formatOrNA { "%.1f FPS".format(it) },
-                        color = FpsColors.Cyan,
-                        fontWeight = FontWeight.Black,
-                        fontSize = 15.sp
+            // THREE LARGE INDEPENDENT CIRCULAR SPEEDOMETERS (Section 6)
+            GlassCard(accent = FpsColors.Cyan, contentPadding = 12.dp) {
+                Text("REAL-TIME SPEEDOMETERS", style = MaterialTheme.typography.labelMedium, color = FpsColors.TextMuted)
+                Spacer(Modifier.height(10.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    CircularSpeedometerGauge(
+                        label = "CPU",
+                        value = cpuVal,
+                        maxValue = 100f,
+                        unit = "%",
+                        sourceNote = latest.cpuFrequencyMhz.formatOrNA { "$it MHz" }.replace("Not Available", latest.cpuUsagePercent.sourceOrReason().take(18)),
+                        accentColor = GaugeColors.forLoadPercent(cpuVal),
+                        size = 104.dp,
+                        strokeWidth = 8.5.dp,
+                        valueFontSize = 18.sp
+                    )
+                    CircularSpeedometerGauge(
+                        label = "GPU",
+                        value = gpuVal,
+                        maxValue = 100f,
+                        unit = "%",
+                        sourceNote = gpuInfo?.model?.take(14) ?: latest.gpuUsagePercent.sourceOrReason().take(18),
+                        accentColor = GaugeColors.forLoadPercent(gpuVal),
+                        size = 104.dp,
+                        strokeWidth = 8.5.dp,
+                        valueFontSize = 18.sp
+                    )
+                    CircularSpeedometerGauge(
+                        label = "FPS",
+                        value = fpsVal,
+                        maxValue = maxHz.coerceAtLeast(60f),
+                        unit = "fps",
+                        sourceNote = latest.fps.sourceOrReason().take(18),
+                        accentColor = GaugeColors.forFps(fpsVal, maxHz),
+                        size = 104.dp,
+                        strokeWidth = 8.5.dp,
+                        valueFontSize = 18.sp
                     )
                 }
+            }
+
+            // FPS Stats Card (Current / Avg / Min / Max / Sampling)
+            GlassCard(accent = GaugeColors.forFps(fpsVal, maxHz)) {
+                Text("Frame-Rate Statistics (Measured Only)", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    text = sourceText(latest.fps) +
-                        " · Frame time: ${latest.frameTimeMs.formatOrNA { "%.1f ms".format(it) }}" +
-                        " · Jank: ${latest.jankPercent.formatOrNA { "%.1f%%".format(it) }}",
-                    style = MaterialTheme.typography.bodySmall
+                    "Source: ${latest.fps.sourceOrReason()} · Sampling: ${latest.samplingIntervalMs}ms · Jank: ${latest.jankPercent.formatOrNA { "%.1f%%".format(it) }}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = FpsColors.TextMuted
                 )
+                Spacer(Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    StatCell("CURRENT", latest.fps.formatOrNA { "%.1f".format(it) }.replace("Not Available", "N/A"), FpsColors.Cyan)
+                    StatCell("AVERAGE", latest.fpsAvg.formatOrNA { "%.1f".format(it) }.replace("Not Available", "N/A"), FpsColors.Emerald)
+                    StatCell("MIN", latest.fpsMin.formatOrNA { "%.1f".format(it) }.replace("Not Available", "N/A"), FpsColors.Amber)
+                    StatCell("MAX", latest.fpsMax.formatOrNA { "%.1f".format(it) }.replace("Not Available", "N/A"), FpsColors.Violet)
+                }
                 Spacer(Modifier.height(8.dp))
                 LiveSparklineChart(
                     values = fpsPoints,
                     minY = 0f,
-                    maxY = (latest.supportedRefreshRatesHz.maxOrNull() ?: 120f).coerceAtLeast(60f),
+                    maxY = maxHz.coerceAtLeast(60f),
                     accent = FpsColors.Cyan,
-                    emptyLabel = "FPS Not Available (start a game session with Shizuku authorized)"
+                    emptyLabel = "FPS Not Available (launch BGMI/BGMI AIR with Shizuku authorized)"
                 )
-            }
-
-            // CPU & GPU Grid
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MetricBox(
-                    title = "CPU Usage",
-                    value = latest.cpuUsagePercent.formatOrNA { "%.1f%%".format(it) },
-                    detail = sourceText(latest.cpuUsagePercent),
-                    accent = FpsColors.Violet,
-                    modifier = Modifier.weight(1f)
-                )
-                MetricBox(
-                    title = "CPU Peak Freq",
-                    value = latest.cpuFrequencyMhz.formatOrNA { "$it MHz" },
-                    detail = if (latest.cpuCoreFrequenciesMhz.isNotEmpty()) "${latest.cpuCoreFrequenciesMhz.size} cores sampled" else sourceText(latest.cpuFrequencyMhz),
-                    accent = FpsColors.Violet,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MetricBox(
-                    title = "GPU Usage",
-                    value = latest.gpuUsagePercent.formatOrNA { "%.0f%%".format(it) },
-                    detail = sourceText(latest.gpuUsagePercent),
-                    accent = FpsColors.Crimson,
-                    modifier = Modifier.weight(1f)
-                )
-                MetricBox(
-                    title = "GPU Frequency",
-                    value = latest.gpuFrequencyMhz.formatOrNA { "$it MHz" },
-                    detail = sourceText(latest.gpuFrequencyMhz),
-                    accent = FpsColors.Crimson,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            if (cpuPoints.size >= 2) {
-                GlassCard(accent = FpsColors.Violet) {
-                    Text("CPU Load Trend (%)", style = MaterialTheme.typography.titleSmall)
-                    Spacer(Modifier.height(6.dp))
-                    LiveSparklineChart(
-                        values = cpuPoints,
-                        minY = 0f,
-                        maxY = 100f,
-                        accent = FpsColors.Violet
-                    )
-                }
             }
 
             // RAM Trend
             GlassCard(accent = FpsColors.Emerald) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("RAM Utilization", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        text = latest.ramUsedPercent.formatOrNA { "%.1f%%".format(it) },
-                        color = FpsColors.Emerald,
-                        fontWeight = FontWeight.Black
-                    )
+                    Text(latest.ramUsedPercent.formatOrNA { "%.1f%%".format(it) }, color = FpsColors.Emerald, fontWeight = FontWeight.Black)
                 }
                 Text(
-                    text = "Used: ${latest.ramUsedMb.formatOrNA { "$it MB" }} · Free: ${latest.ramAvailableMb.formatOrNA { "$it MB" }} · Total: ${latest.ramTotalMb.formatOrNA { "$it MB" }}",
+                    "Used: ${latest.ramUsedMb.formatOrNA { "$it MB" }} · Free: ${latest.ramAvailableMb.formatOrNA { "$it MB" }} · Total: ${latest.ramTotalMb.formatOrNA { "$it MB" }}",
                     style = MaterialTheme.typography.bodySmall
                 )
                 Spacer(Modifier.height(8.dp))
-                LiveSparklineChart(
-                    values = ramPoints,
-                    minY = 0f,
-                    maxY = 100f,
-                    accent = FpsColors.Emerald,
-                    emptyLabel = "Collecting RAM samples…"
-                )
+                LiveSparklineChart(values = ramPoints, minY = 0f, maxY = 100f, accent = FpsColors.Emerald, emptyLabel = "Collecting RAM samples…")
             }
 
-            // Thermal & Battery Trend
+            // Battery & Thermal Trend
             GlassCard(accent = FpsColors.Amber) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Battery & Device Thermals", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        text = latest.batteryTempC.formatOrNA { "%.1f°C".format(it) },
-                        color = FpsColors.Amber,
-                        fontWeight = FontWeight.Black
-                    )
+                    Text("Thermals & Battery", style = MaterialTheme.typography.titleMedium)
+                    Text(latest.batteryTempC.formatOrNA { "%.1f°C".format(it) }, color = FpsColors.Amber, fontWeight = FontWeight.Black)
                 }
                 Text(
-                    text = "Device/SoC Temp: ${latest.deviceTempC.formatOrNA { "%.1f°C".format(it) }} · Thermal Headroom: ${latest.thermalHeadroom.formatOrNA { "%.2f".format(it) }}",
-                    style = MaterialTheme.typography.bodySmall
-                )
-                Text(
-                    text = "Battery: ${latest.batteryPercent.formatOrNA { "$it%" }} (${if (latest.batteryCharging) "Charging" else "Discharging"}) · Voltage: ${latest.batteryVoltageMv.formatOrNA { "$it mV" }}",
+                    "Device Temp: ${latest.deviceTempC.formatOrNA { "%.1f°C".format(it) }} · Battery: ${latest.batteryPercent.formatOrNA { "$it%" }} · Session: $sessionLabel",
                     style = MaterialTheme.typography.bodySmall
                 )
                 Spacer(Modifier.height(8.dp))
-                LiveSparklineChart(
-                    values = battTempPoints,
-                    minY = 20f,
-                    maxY = 55f,
-                    accent = FpsColors.Amber,
-                    emptyLabel = "Collecting battery temp samples…"
-                )
-            }
-
-            // Display & Session info
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MetricBox(
-                    title = "Refresh Rate",
-                    value = latest.refreshRateHz.formatOrNA { "${it.toInt()} Hz" },
-                    detail = if (latest.supportedRefreshRatesHz.isNotEmpty())
-                        "Modes: ${latest.supportedRefreshRatesHz.joinToString("/") { "${it.toInt()}" }}Hz"
-                    else "DisplayManager",
-                    accent = FpsColors.Cyan,
-                    modifier = Modifier.weight(1f)
-                )
-                MetricBox(
-                    title = "Resolution",
-                    value = if (latest.screenWidthPx > 0) "${latest.screenWidthPx}×${latest.screenHeightPx}" else "Not Available",
-                    detail = "Session: $sessionLabel",
-                    accent = FpsColors.Cyan,
-                    modifier = Modifier.weight(1f)
-                )
+                LiveSparklineChart(values = battTempPoints, minY = 20f, maxY = 55f, accent = FpsColors.Amber, emptyLabel = "Collecting thermal samples…")
             }
 
             Spacer(Modifier.height(20.dp))
@@ -228,23 +182,9 @@ fun PerformanceCenterScreen(
 }
 
 @Composable
-private fun MetricBox(
-    title: String,
-    value: String,
-    detail: String,
-    accent: Color,
-    modifier: Modifier = Modifier
-) {
-    GlassCard(modifier = modifier, accent = accent, contentPadding = 12.dp) {
-        Text(title, style = MaterialTheme.typography.labelSmall, color = FpsColors.TextMuted)
-        Spacer(Modifier.height(4.dp))
-        Text(value, fontSize = 16.sp, fontWeight = FontWeight.Black, color = accent)
-        Spacer(Modifier.height(2.dp))
-        Text(detail, style = MaterialTheme.typography.bodySmall, color = FpsColors.TextSecondary, maxLines = 2)
+private fun StatCell(label: String, value: String, color: Color) {
+    Column {
+        Text(label, fontSize = 9.sp, fontWeight = FontWeight.Bold, color = FpsColors.TextMuted)
+        Text(value, fontSize = 15.sp, fontWeight = FontWeight.Black, color = color)
     }
-}
-
-private fun sourceText(metric: MetricValue<*>): String = when (metric) {
-    is MetricValue.Available -> "Source: ${metric.source}"
-    is MetricValue.Unavailable -> metric.reason
 }

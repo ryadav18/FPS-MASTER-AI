@@ -226,6 +226,7 @@ fun AiAssistantScreen(
         var endpoint by remember { mutableStateOf(settings.aiEndpointUrl) }
         var model by remember { mutableStateOf(settings.aiModelName) }
         var keyDraft by remember { mutableStateOf("") }
+        var showAdvanced by remember { mutableStateOf(false) }
 
         AlertDialog(
             onDismissRequest = { showKeyDialog = false },
@@ -234,7 +235,7 @@ fun AiAssistantScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Stored encrypted with Android Keystore AES-256-GCM. Never logged or backed up.",
+                        "Pick a provider and paste your API key — no backend URL required. Encrypted locally with Android Keystore AES-256-GCM; never logged.",
                         style = MaterialTheme.typography.bodySmall
                     )
                     if (apiKeyPreview != null) {
@@ -242,7 +243,7 @@ fun AiAssistantScreen(
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         FilterChip(
-                            selected = provider == "gemini",
+                            selected = provider == "gemini" && endpoint.contains("googleapis"),
                             onClick = {
                                 provider = "gemini"
                                 endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
@@ -251,43 +252,45 @@ fun AiAssistantScreen(
                             label = { Text("Gemini") }
                         )
                         FilterChip(
-                            selected = provider == "openai_compatible",
+                            selected = provider == "openai_compatible" && endpoint.contains("openai"),
                             onClick = {
                                 provider = "openai_compatible"
                                 endpoint = "https://api.openai.com/v1/chat/completions"
                                 model = "gpt-4o-mini"
                             },
-                            label = { Text("OpenAI-Compatible") }
+                            label = { Text("OpenAI") }
+                        )
+                        FilterChip(
+                            selected = provider == "openai_compatible" && endpoint.contains("groq"),
+                            onClick = {
+                                provider = "openai_compatible"
+                                endpoint = "https://api.groq.com/openai/v1/chat/completions"
+                                model = "llama-3.3-70b-versatile"
+                            },
+                            label = { Text("Groq") }
                         )
                     }
                     OutlinedTextField(
-                        value = endpoint,
-                        onValueChange = { endpoint = it },
-                        label = { Text("HTTPS Endpoint URL") },
-                        singleLine = true
-                    )
-                    OutlinedTextField(
-                        value = model,
-                        onValueChange = { model = it },
-                        label = { Text("Model Name") },
-                        singleLine = true
-                    )
-                    OutlinedTextField(
                         value = keyDraft,
                         onValueChange = { keyDraft = it },
-                        label = { Text("API Key (leave blank to keep existing)") },
+                        label = { Text("Paste API Key (blank keeps existing)") },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true
                     )
+                    TextButton(onClick = { showAdvanced = !showAdvanced }) {
+                        Text(if (showAdvanced) "Hide Advanced Settings" else "Advanced Endpoint / Model")
+                    }
+                    if (showAdvanced) {
+                        OutlinedTextField(value = endpoint, onValueChange = { endpoint = it }, label = { Text("HTTPS Endpoint") }, singleLine = true)
+                        OutlinedTextField(value = model, onValueChange = { model = it }, label = { Text("Model Name") }, singleLine = true)
+                    }
                 }
             },
             confirmButton = {
                 Button(onClick = {
                     vm.saveAiSettings(provider, endpoint, model, keyDraft)
                     showKeyDialog = false
-                }) {
-                    Text("Save")
-                }
+                }) { Text("Save Securely") }
             },
             dismissButton = {
                 Row {

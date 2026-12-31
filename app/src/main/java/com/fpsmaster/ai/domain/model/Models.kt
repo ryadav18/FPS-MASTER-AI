@@ -24,6 +24,11 @@ sealed class MetricValue<out T> {
         is Available -> formatter(value)
         is Unavailable -> "Not Available"
     }
+
+    fun sourceOrReason(): String = when (this) {
+        is Available -> source
+        is Unavailable -> reason
+    }
 }
 
 data class TelemetrySnapshot(
@@ -41,6 +46,7 @@ data class TelemetrySnapshot(
     val thermalStatusLabel: String = "Unknown",
     val thermalStatusLevel: Int = -1,
     val thermalHeadroom: MetricValue<Float> = MetricValue.Unavailable("Not Available"),
+    val thermalZones: List<ThermalZoneReading> = emptyList(),
     val batteryTempC: MetricValue<Float> = MetricValue.Unavailable("Not Available"),
     val batteryPercent: MetricValue<Int> = MetricValue.Unavailable("Not Available"),
     val batteryCharging: Boolean = false,
@@ -50,11 +56,77 @@ data class TelemetrySnapshot(
     val screenWidthPx: Int = 0,
     val screenHeightPx: Int = 0,
     val fps: MetricValue<Float> = MetricValue.Unavailable("Not Available"),
+    val fpsAvg: MetricValue<Float> = MetricValue.Unavailable("Not Available"),
+    val fpsMin: MetricValue<Float> = MetricValue.Unavailable("Not Available"),
+    val fpsMax: MetricValue<Float> = MetricValue.Unavailable("Not Available"),
     val frameTimeMs: MetricValue<Float> = MetricValue.Unavailable("Not Available"),
     val frameP99Ms: MetricValue<Float> = MetricValue.Unavailable("Not Available"),
     val jankPercent: MetricValue<Float> = MetricValue.Unavailable("Not Available"),
+    val samplingIntervalMs: Int = 1500,
     val activeGamePackage: String? = null,
     val sessionDurationMs: Long = 0L
+)
+
+data class ThermalZoneReading(
+    val name: String,
+    val typeLabel: String,
+    val valueC: Float,
+    val statusCode: Int = 0
+)
+
+data class CpuHardwareInfo(
+    val architecture: String,
+    val socModel: String,
+    val coreCount: Int,
+    val abis: List<String>,
+    val coreCurrentFreqMhz: List<Int>,
+    val coreMinFreqMhz: List<Int>,
+    val coreMaxFreqMhz: List<Int>,
+    val availableFrequenciesMhz: List<Int>,
+    val isLockedReadOnly: Boolean = true,
+    val readOnlyReason: String = "Production Android kernels lock CPU governor and clock writes from user/ADB apps."
+)
+
+data class GpuHardwareInfo(
+    val model: String,
+    val vendor: String,
+    val driverVersion: String,
+    val openGlVersion: String,
+    val vulkanSupported: Boolean,
+    val availableFreqsMhz: List<Int>,
+    val source: String,
+    val isLockedReadOnly: Boolean = true,
+    val readOnlyReason: String = "GPU clock & voltage tuning require kernel/root interfaces unavailable on locked devices."
+)
+
+data class NetworkMetrics(
+    val connected: Boolean,
+    val transportLabel: String, // "Wi-Fi", "5G/Cellular", "Ethernet", "Offline"
+    val isValidated: Boolean,
+    val downstreamKbps: Int?,
+    val upstreamKbps: Int?,
+    val wifiRssiDbm: Int?,
+    val wifiLinkSpeedMbps: Int?,
+    val pingAvgMs: Float? = null,
+    val pingMinMs: Float? = null,
+    val pingMaxMs: Float? = null,
+    val jitterMs: Float? = null,
+    val packetLossPct: Float? = null,
+    val pingTargetHost: String? = null,
+    val stabilityLabel: String = "Not Tested",
+    val sampledAtMs: Long = System.currentTimeMillis()
+)
+
+data class TouchSpecs(
+    val displayMaxRefreshHz: Float,
+    val displayActiveRefreshHz: Float,
+    val touchSlopPx: Int,
+    val longPressTimeoutMs: Int,
+    val doubleTapTimeoutMs: Int,
+    val multiTouchDistinct: Boolean,
+    val multiTouchJazzhand: Boolean,
+    val touchSamplingRateInfo: String,
+    val compatibilityNote: String
 )
 
 enum class PerformanceProfileType(
@@ -63,29 +135,35 @@ enum class PerformanceProfileType(
     val tagline: String,
     val accentHex: Long
 ) {
-    PERFORMANCE(
-        displayName = "Performance Mode",
-        shortName = "Performance",
-        tagline = "Max supported refresh rate, Game Mode performance hint, reduced UI animations",
-        accentHex = 0xFFFF2E54
-    ),
     BALANCED(
-        displayName = "Balanced Mode",
+        displayName = "Balanced",
         shortName = "Balanced",
         tagline = "Stable frame pacing with balanced display Hz and thermal awareness",
         accentHex = 0xFF00E5FF
     ),
+    PERFORMANCE(
+        displayName = "Performance",
+        shortName = "Perf",
+        tagline = "High refresh preference, Game Mode performance hint, reduced UI animations",
+        accentHex = 0xFF3B82F6
+    ),
+    HIGH_PERFORMANCE(
+        displayName = "High Performance",
+        shortName = "High Perf",
+        tagline = "Max hardware refresh rate, DND option, keep-awake timeout & aggressive monitoring",
+        accentHex = 0xFFFF2E54
+    ),
     BATTERY_SAVER(
-        displayName = "Battery Saver Mode",
+        displayName = "Battery Saver",
         shortName = "Battery",
-        tagline = "60Hz preference, reduced brightness/animations, standard Game Mode battery hint",
+        tagline = "60Hz preference, reduced brightness/animations & Game Mode battery hint",
         accentHex = 0xFF00E676
     ),
     CUSTOM(
-        displayName = "Custom Mode",
+        displayName = "Custom",
         shortName = "Custom",
-        tagline = "Choose individual supported, reversible Android settings",
-        accentHex = 0xFF7C4DFF
+        tagline = "Tune individual supported, reversible Android options per game",
+        accentHex = 0xFF8B5CF6
     )
 }
 
@@ -96,9 +174,56 @@ data class CustomOptimizationOptions(
     val targetBrightnessPercent: Int? = null,
     val reduceAnimationScales: Boolean = true,
     val applyGameModeHint: Boolean = true,
-    val gameModeHint: String = "performance", // "performance", "standard", "battery"
+    val gameModeHint: String = "performance",
+    val downscaleRatio: Float? = null, // e.g., 1.0f, 0.9f, 0.85f, 0.8f, 0.7f (per-app Game Mode)
     val enableDndDuringSession: Boolean = false,
-    val keepScreenAwakeTimeoutMs: Int? = 1800000 // 30 min max
+    val keepScreenAwakeTimeoutMs: Int? = 1800000
+)
+
+/**
+ * Exact 4 Primary Gaming Control states required by Section 17.
+ */
+enum class PrimaryGamingState(
+    val label: String,
+    val colorHex: Long,
+    val explanation: String
+) {
+    PRIMARY_GAMING_CONTROL_ACTIVE(
+        label = "PRIMARY GAMING CONTROL ACTIVE",
+        colorHex = 0xFF00E676,
+        explanation = "FPS MASTER AI is actively managing the current BGMI / BGMI AIR session with live telemetry and profile controls."
+    ),
+    PRIMARY_CONTROL_CONFIGURED(
+        label = "PRIMARY CONTROL CONFIGURED",
+        colorHex = 0xFF00E5FF,
+        explanation = "Auto Gaming Mode, Usage Access, games, and user preference are ready. Launch BGMI or BGMI AIR to activate automatically."
+    ),
+    COMPATIBILITY_LIMITED(
+        label = "COMPATIBILITY LIMITED",
+        colorHex = 0xFFFFB300,
+        explanation = "Grant missing Usage Access / Overlay / Shizuku permissions or disable overlapping OEM pop-ups for smoother control."
+    ),
+    SYSTEM_DEFAULT_REPLACEMENT_NOT_SUPPORTED(
+        label = "SYSTEM DEFAULT REPLACEMENT NOT SUPPORTED",
+        colorHex = 0xFFFF2E54,
+        explanation = "This Android / ColorOS build does not expose a public API to replace the manufacturer's built-in Game Assistant. FPS MASTER AI operates as your primary user-facing gaming hub without disabling OEM system apps."
+    )
+}
+
+data class OemGameServiceInfo(
+    val packageName: String,
+    val displayName: String,
+    val isInstalled: Boolean
+)
+
+data class PrimaryGamingStatusReport(
+    val state: PrimaryGamingState,
+    val systemGameManagerAvailable: Boolean,
+    val defaultAppsSettingsAvailable: Boolean,
+    val detectedOemServices: List<OemGameServiceInfo>,
+    val canReplaceSystemGameAssistant: Boolean = false,
+    val differenceExplanation: String,
+    val compatibilityNotes: List<String>
 )
 
 enum class GfxPresetType(
@@ -147,9 +272,9 @@ data class GfxRecommendation(
     val shadows: String,
     val styleAdvice: String,
     val powerBalanceLabel: String,
-    val batteryVsPerformanceScore: Int, // 0 = battery, 100 = performance
+    val batteryVsPerformanceScore: Int,
     val hardwareNote: String,
-    val appliedByApp: Boolean = false, // Always false for BGMI/BGMI AIR: honest!
+    val appliedByApp: Boolean = false,
     val manualApplySteps: List<String>
 )
 
@@ -168,7 +293,9 @@ data class DeviceInfo(
     val supportedRefreshRatesHz: List<Float>,
     val screenResolution: String,
     val totalRamMb: Long,
-    val availableProcessors: Int
+    val availableProcessors: Int,
+    val isHdrCapable: Boolean = false,
+    val isWideColorGamut: Boolean = false
 )
 
 enum class OverlayEdge {
