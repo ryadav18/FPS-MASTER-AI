@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="."/>
+        <exclude domain="file" path="secure_ai_config.enc"/>
+        <exclude domain="database" path="fpsmaster_ai.db"/>
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="secure_ai_config.enc"/>
+    </device-transfer>
+</data-extraction-rules>

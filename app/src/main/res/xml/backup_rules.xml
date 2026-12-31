@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="sharedpref" path="."/>
+    <exclude domain="file" path="secure_ai_config.enc"/>
+    <exclude domain="database" path="fpsmaster_ai.db"/>
+</full-backup-content>

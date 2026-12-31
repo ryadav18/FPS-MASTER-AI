@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">FPS MASTER AI</string>
+    <string name="notif_channel_session_name">Gaming Session Monitor</string>
+    <string name="notif_channel_session_desc">Shows when FPS MASTER AI is monitoring an active gaming session or floating panel.</string>
+    <string name="notif_channel_restore_name">Setting Restore Alerts</string>
+    <string name="notif_channel_restore_desc">Alerts if a temporary system setting needs manual or automatic restoration after a session or reboot.</string>
+</resources>
